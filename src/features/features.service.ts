@@ -1,7 +1,7 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { ConfigService } from '@nestjs/config';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { v2 as cloudinary } from 'cloudinary';
 import {
   ClassLevel,
@@ -28,14 +28,25 @@ import {
   UploadedFileDocument,
   GeneratedPaper,
   GeneratedPaperDocument,
+  StudentProfile,
+  StudentProfileDocument,
 } from '../schemas/schemas';
 import { GeminiService } from '../ai/gemini.service';
+import {
+  SyllabusPaperService,
+  PAPER_CATEGORIES,
+  DIFFICULTY_LEVELS,
+  classifyLearningLevel,
+  normalizeCategory,
+  normalizeDifficulty,
+} from '../ai/syllabus-paper.service';
 
 @Injectable()
 export class FeaturesService {
   constructor(
     private config: ConfigService,
     private gemini: GeminiService,
+    private syllabusPaper: SyllabusPaperService,
     @InjectModel(ClassLevel.name) private classModel: Model<ClassLevelDocument>,
     @InjectModel(Subject.name) private subjectModel: Model<SubjectDocument>,
     @InjectModel(Chapter.name) private chapterModel: Model<ChapterDocument>,
@@ -55,6 +66,8 @@ export class FeaturesService {
     private fileModel: Model<UploadedFileDocument>,
     @InjectModel(GeneratedPaper.name)
     private genPaperModel: Model<GeneratedPaperDocument>,
+    @InjectModel(StudentProfile.name)
+    private profileModel: Model<StudentProfileDocument>,
   ) {
     cloudinary.config({
       cloud_name: this.config.get<string>('CLOUDINARY_CLOUD_NAME'),
@@ -179,7 +192,7 @@ Explain clearly in simple English with bullet points, formulas, examples, and bo
     return { ok: true };
   }
 
-  // 2. AI QUIZ GENERATOR
+  // 2. AI QUIZ GENERATOR (Strictly Grounded in MongoDB Syllabus)
   async generateQuiz(body: {
     className: string;
     board: string;
@@ -190,16 +203,44 @@ Explain clearly in simple English with bullet points, formulas, examples, and bo
     questionCount: number;
     questionType?: string;
   }) {
-    const count = Math.min(10, Math.max(3, Number(body.questionCount) || 5));
+    const count = Math.min(15, Math.max(3, Number(body.questionCount) || 5));
+    const difficulty = normalizeDifficulty(body.difficulty);
+    const isAllChapters =
+      !body.chapter || body.chapter === 'All Chapters';
 
-    const prompt = `Generate ${count} exam-style multiple-choice questions for a Pakistani Board student.
-Class: ${body.className}
+    const scope = await this.syllabusPaper.resolveSyllabusScope({
+      className: body.className || 'Class 9',
+      subjectName: body.subject || 'Physics',
+      category: isAllChapters ? 'BOARD_PATTERN' : 'CHAPTER_WISE',
+      chaptersText: body.chapter,
+    });
+
+    const syllabusBlock = scope.chapters
+      .map((ch) => {
+        const topics = Array.from(
+          new Set([
+            ...(ch.importantTopics || []),
+            ...(ch.topics || []),
+            ch.title,
+          ]),
+        );
+        return `- Ch ${ch.number}: "${ch.title}" | Topics: [${topics.join(', ')}]`;
+      })
+      .join('\n');
+
+    const systemInstruction = `You are a Pakistani Board Exam Quiz Generator (${body.board || 'FBISE'}).
+STRICT SYLLABUS GROUNDING: Only generate questions from the exact Class, Subject, Chapters, and Topics listed below. Never invent random or out-of-syllabus topics.`;
+
+    const prompt = `Generate ${count} exam-style multiple-choice questions strictly grounded in this syllabus:
+Class: ${scope.classLevel.name}
 Board: ${body.board || 'FBISE'}
-Subject: ${body.subject}
-Chapter: ${body.chapter || 'All Chapters'}
-Topic Focus: ${body.topic || 'Important Board Topics'}
-Difficulty: ${body.difficulty || 'Medium'}
+Subject: ${scope.subject.name}
+Topic Focus: ${body.topic || 'Core Syllabus Topics'}
+Difficulty: ${difficulty}
 Style: ${body.questionType || 'MCQs'}
+
+ALLOWED SYLLABUS CHAPTERS & TOPICS:
+${syllabusBlock}
 
 Return STRICT JSON:
 {
@@ -209,18 +250,58 @@ Return STRICT JSON:
       "question": "Question text here",
       "options": ["Option A", "Option B", "Option C", "Option D"],
       "correctIndex": 0,
-      "topic": "Specific Topic Name",
+      "chapter": "Exact Chapter Title from ALLOWED SYLLABUS",
+      "topic": "Specific Topic Name from that Chapter",
+      "difficulty": "${difficulty}",
       "pastPaperRef": "Board Trend (e.g. FBISE Pattern)",
       "explanation": "Clear 1-2 line explanation of the correct answer"
     }
   ]
 }`;
 
-    const data = await this.gemini.generate({ prompt, expectJson: true });
-    const questions = Array.isArray(data?.questions) ? data.questions : [];
-    if (questions.length === 0) {
+    const data = await this.gemini.generate({
+      prompt,
+      systemInstruction,
+      expectJson: true,
+    });
+    const rawQuestions = Array.isArray(data?.questions) ? data.questions : [];
+    if (rawQuestions.length === 0) {
       throw new BadRequestException('Could not generate quiz. Please try again.');
     }
+
+    const questions = rawQuestions.map((q: any, idx: number) => {
+      const options =
+        Array.isArray(q.options) && q.options.length >= 2
+          ? q.options.slice(0, 4).map((o: any) => String(o))
+          : ['Option A', 'Option B', 'Option C', 'Option D'];
+      const correctIndex = Math.max(
+        0,
+        Math.min(options.length - 1, Number(q.correctIndex) || 0),
+      );
+      const matchedCh =
+        scope.chapters.find(
+          (c) =>
+            c.title.toLowerCase() === String(q.chapter || '').toLowerCase() ||
+            String(q.chapter || '')
+              .toLowerCase()
+              .includes(c.title.toLowerCase()),
+        )?.title ||
+        scope.chapters[0]?.title ||
+        body.chapter ||
+        'General';
+
+      return {
+        id: q.id || `q${idx + 1}`,
+        question: String(q.question || '').trim(),
+        options,
+        correctIndex,
+        chapter: matchedCh,
+        topic: String(q.topic || body.topic || matchedCh).trim(),
+        difficulty: normalizeDifficulty(q.difficulty || difficulty),
+        pastPaperRef: q.pastPaperRef || `${body.board || 'FBISE'} Pattern`,
+        explanation: String(q.explanation || '').trim(),
+      };
+    });
 
     return { questions };
   }
@@ -233,23 +314,52 @@ Return STRICT JSON:
       throw new BadRequestException('No quiz questions submitted.');
     }
 
+    const subjectName = body.subject || 'Physics';
+    const className = body.className || 'Class 9';
+
     let correctCount = 0;
-    const topicStats = new Map<string, { correct: number; total: number }>();
+    const chapterStats = new Map<string, { correct: number; total: number }>();
+    const topicStats = new Map<
+      string,
+      { chapter: string; topic: string; correct: number; total: number }
+    >();
 
     const evaluatedQuestions = questions.map((q, idx) => {
       const key = q.id || `q${idx + 1}`;
-      const selected = answers[key] !== undefined ? Number(answers[key]) : null;
+      const selected =
+        answers[key] !== undefined && answers[key] !== null
+          ? Number(answers[key])
+          : null;
       const isCorrect = selected === Number(q.correctIndex);
       if (isCorrect) correctCount++;
 
-      const topicName = q.topic || body.topic || body.chapter || body.subject;
-      const tStat = topicStats.get(topicName) || { correct: 0, total: 0 };
+      const chapterName =
+        q.chapter ||
+        (body.chapter && body.chapter !== 'All Chapters'
+          ? body.chapter
+          : 'General');
+      const topicName = (q.topic || body.topic || chapterName || subjectName).trim();
+
+      const cStat = chapterStats.get(chapterName) || { correct: 0, total: 0 };
+      cStat.total += 1;
+      if (isCorrect) cStat.correct += 1;
+      chapterStats.set(chapterName, cStat);
+
+      const tKey = topicName.toLowerCase();
+      const tStat = topicStats.get(tKey) || {
+        chapter: chapterName,
+        topic: topicName,
+        correct: 0,
+        total: 0,
+      };
       tStat.total += 1;
       if (isCorrect) tStat.correct += 1;
-      topicStats.set(topicName, tStat);
+      topicStats.set(tKey, tStat);
 
       return {
         ...q,
+        chapter: chapterName,
+        topic: topicName,
         userSelectedIndex: selected,
         isCorrect,
       };
@@ -259,12 +369,45 @@ Return STRICT JSON:
     const totalMarks = totalQuestions * 2;
     const score = correctCount * 2;
     const percentage = Math.round((correctCount / totalQuestions) * 100);
+    const learningLevel = classifyLearningLevel(percentage);
+
+    const chapterBreakdown = Array.from(chapterStats.entries()).map(
+      ([chapter, stat]) => ({
+        chapter,
+        total: stat.total,
+        correct: stat.correct,
+        accuracy: Math.round((stat.correct / stat.total) * 100),
+      }),
+    );
+
+    const topicBreakdown = Array.from(topicStats.values()).map((stat) => {
+      const accuracy = Math.round((stat.correct / stat.total) * 100);
+      const status =
+        accuracy < 50 ? 'Weak' : accuracy < 80 ? 'Moderate' : 'Strong';
+      return {
+        topic: stat.topic,
+        chapter: stat.chapter,
+        total: stat.total,
+        correct: stat.correct,
+        wrong: stat.total - stat.correct,
+        accuracy,
+        status,
+      };
+    });
+
+    const strongTopics = topicBreakdown
+      .filter((t) => t.accuracy >= 80)
+      .map((t) => t.topic);
+    const weakTopics = topicBreakdown
+      .filter((t) => t.accuracy < 80)
+      .sort((a, b) => a.accuracy - b.accuracy)
+      .map((t) => t.topic);
 
     const attempt = await this.quizModel.create({
       userId,
-      className: body.className || 'Class 9',
+      className,
       board: body.board || 'FBISE',
-      subject: body.subject || 'Physics',
+      subject: subjectName,
       chapter: body.chapter || 'All Chapters',
       topic: body.topic || '',
       difficulty: body.difficulty || 'Medium',
@@ -276,34 +419,83 @@ Return STRICT JSON:
       totalMarks,
       percentage,
       timeTakenSeconds: Number(body.timeTakenSeconds) || 0,
+      learningLevel,
+      chapterBreakdown,
+      topicBreakdown,
+      strongTopics,
+      weakTopics,
+      sourceType: body.sourceType || 'AI_QUIZ',
+      paperId:
+        body.paperId && Types.ObjectId.isValid(body.paperId)
+          ? new Types.ObjectId(body.paperId)
+          : null,
     });
 
-    for (const [topicName, stat] of topicStats.entries()) {
-      const accuracy = Math.round((stat.correct / stat.total) * 100);
+    // Cumulative analytics persistence per topic in WeaknessReport
+    for (const stat of topicStats.values()) {
+      const existing = await this.weaknessModel.findOne({
+        userId,
+        subject: subjectName,
+        topic: stat.topic,
+      });
+
+      const prevAttempted = existing?.questionsAttempted || 0;
+      const prevCorrect = existing?.correctCount || 0;
+      const prevWrong = existing?.wrongCount || 0;
+
+      const questionsAttempted = prevAttempted + stat.total;
+      const cumulativeCorrect = prevCorrect + stat.correct;
+      const cumulativeWrong = prevWrong + (stat.total - stat.correct);
+      const accuracy = Math.round(
+        (cumulativeCorrect / Math.max(1, questionsAttempted)) * 100,
+      );
+      const status =
+        accuracy < 50 ? 'Weak' : accuracy < 80 ? 'Moderate' : 'Strong';
+      const priorityScore = (100 - accuracy) + cumulativeWrong * 8;
+
       await this.weaknessModel.findOneAndUpdate(
-        { userId, subject: body.subject, topic: topicName },
+        { userId, subject: subjectName, topic: stat.topic },
         {
           userId,
-          subject: body.subject,
-          chapter: body.chapter || 'General',
-          topic: topicName,
+          className,
+          subject: subjectName,
+          chapter: stat.chapter || body.chapter || 'General',
+          topic: stat.topic,
           accuracy,
+          questionsAttempted,
+          correctCount: cumulativeCorrect,
+          wrongCount: cumulativeWrong,
+          status,
+          priorityScore,
+          lastTestedAt: new Date(),
           pattern:
             accuracy < 50
               ? 'Conceptual Gap'
-              : accuracy < 75
-              ? 'Needs Practice'
-              : 'Strong Topic',
+              : accuracy < 80
+                ? 'Needs Practice'
+                : 'Strong Topic',
           recommendation:
-            accuracy < 75
-              ? `Your accuracy in ${topicName} is ${accuracy}%. Re-watch the chapter lecture and ask AI Assistant for worked examples.`
-              : `Good mastery (${accuracy}%) in ${topicName}. Keep revising with past papers.`,
+            accuracy < 50
+              ? `High-priority weak area (${accuracy}% accuracy across ${questionsAttempted} questions). Re-watch the ${stat.chapter} recorded lecture, review core definitions with AI Assistant, and generate a Beginner-level personalized drill.`
+              : accuracy < 80
+                ? `Developing area (${accuracy}% accuracy). Solve mixed application questions on ${stat.topic} to cross the 80% mastery threshold.`
+                : `Strong mastery (${accuracy}% accuracy). Maintain retention with occasional Advanced board-pattern mock papers.`,
         },
         { new: true, upsert: true },
       );
     }
 
-    return { attempt };
+    return {
+      attempt,
+      analytics: {
+        percentage,
+        learningLevel,
+        strongTopics,
+        weakTopics,
+        chapterBreakdown,
+        topicBreakdown,
+      },
+    };
   }
 
   async getQuizHistory(userId: string) {
@@ -486,22 +678,38 @@ Return STRICT JSON:
     return this.analysisModel.find({ userId }).sort({ createdAt: -1 }).lean();
   }
 
-  // 4. PUBLISHED AI GENERATED PAPERS FOR STUDENTS
+  // 4. PUBLISHED AI GENERATED PAPERS FOR STUDENTS (Teacher-published only)
   async getPublishedGeneratedPapers(className?: string) {
-    const query: any = { isPublished: true };
+    const query: any = { isPublished: true, isPersonalized: { $ne: true } };
     if (className && className !== 'All') {
       query.className = className;
     }
     return this.genPaperModel.find(query).sort({ createdAt: -1 }).lean();
   }
 
-  // 5. WEAKNESS DETECTION
+  // 5. WEAKNESS DETECTION & STUDENT PERFORMANCE ANALYTICS
   async getWeaknessReport(userId: string) {
-    const [weaknesses, quizzes, progress] = await Promise.all([
-      this.weaknessModel.find({ userId }).sort({ accuracy: 1 }).lean(),
-      this.quizModel.find({ userId }).sort({ createdAt: -1 }).lean(),
-      this.progressModel.find({ userId }).lean(),
-    ]);
+    const [weaknesses, quizzes, progress, lectures, profile, personalizedPapers] =
+      await Promise.all([
+        this.weaknessModel
+          .find({ userId })
+          .sort({ priorityScore: -1, accuracy: 1 })
+          .lean(),
+        this.quizModel.find({ userId }).sort({ createdAt: -1 }).lean(),
+        this.progressModel.find({ userId }).lean(),
+        this.lectureModel
+          .find({ isPublished: true })
+          .populate('classId', 'name')
+          .populate('subjectId', 'name')
+          .populate('chapterId', 'number title')
+          .lean(),
+        this.profileModel.findOne({ userId }).lean(),
+        this.genPaperModel
+          .find({ userId })
+          .sort({ createdAt: -1 })
+          .limit(12)
+          .lean(),
+      ]);
 
     const subjMap = new Map<string, { totalPct: number; count: number }>();
     for (const q of quizzes) {
@@ -515,24 +723,128 @@ Return STRICT JSON:
       name,
       score: Math.round(s.totalPct / s.count),
       attempts: s.count,
+      learningLevel: classifyLearningLevel(Math.round(s.totalPct / s.count)),
     }));
 
-    const overallReadiness =
-      subjectAverages.length > 0
+    const overallPerformancePercentage =
+      quizzes.length > 0
         ? Math.round(
-            subjectAverages.reduce((acc, s) => acc + s.score, 0) /
-              subjectAverages.length,
+            quizzes.reduce((acc, q) => acc + (q.percentage || 0), 0) /
+              quizzes.length,
           )
         : 0;
 
+    const learningLevel = classifyLearningLevel(overallPerformancePercentage);
+
+    const enrichedTopics = weaknesses.map((w: any, index: number) => {
+      const acc = Number(w.accuracy) || 0;
+      const status =
+        w.status || (acc < 50 ? 'Weak' : acc < 80 ? 'Moderate' : 'Strong');
+      const priorityRank = index + 1;
+      const priorityLabel =
+        acc < 50
+          ? 'High Priority'
+          : acc < 80
+            ? 'Medium Priority'
+            : 'Mastered';
+      return {
+        ...w,
+        status,
+        priorityRank,
+        priorityLabel,
+      };
+    });
+
+    const strongTopics = enrichedTopics.filter((t) => t.accuracy >= 80);
+    const moderateTopics = enrichedTopics.filter(
+      (t) => t.accuracy >= 50 && t.accuracy < 80,
+    );
+    const weakTopics = enrichedTopics
+      .filter((t) => t.accuracy < 80)
+      .sort(
+        (a, b) =>
+          (b.priorityScore || 0) - (a.priorityScore || 0) ||
+          a.accuracy - b.accuracy,
+      );
+
+    // Build Targeted Preparation Plan & Matched Recorded Lectures / Drills
+    const studentClass = profile?.className || 'Class 9';
+    const targetedPreparationPlan = weakTopics.slice(0, 6).map((wt, idx) => {
+      const matchedLecture =
+        lectures.find((lec: any) => {
+          const sameClass =
+            !lec.classId?.name || lec.classId.name === (wt.className || studentClass);
+          const sameSubject =
+            lec.subjectId?.name?.toLowerCase() === wt.subject?.toLowerCase();
+          const chMatch =
+            wt.chapter &&
+            lec.chapterId?.title
+              ?.toLowerCase()
+              .includes(wt.chapter.toLowerCase());
+          const topMatch =
+            wt.topic &&
+            (lec.topic?.toLowerCase().includes(wt.topic.toLowerCase()) ||
+              lec.title?.toLowerCase().includes(wt.topic.toLowerCase()));
+          return sameClass && sameSubject && (chMatch || topMatch);
+        }) ||
+        lectures.find(
+          (lec: any) =>
+            lec.subjectId?.name?.toLowerCase() === wt.subject?.toLowerCase(),
+        ) ||
+        null;
+
+      const recommendedDifficulty = wt.accuracy < 50 ? 'Easy' : 'Medium';
+
+      return {
+        step: idx + 1,
+        priority: wt.priorityLabel,
+        subject: wt.subject,
+        className: wt.className || studentClass,
+        chapter: wt.chapter || 'Core Syllabus',
+        topic: wt.topic,
+        currentAccuracy: wt.accuracy,
+        targetAccuracy: 80,
+        actionPlan:
+          wt.accuracy < 50
+            ? `Rebuild foundational concepts for "${wt.topic}" before attempting hard board questions.`
+            : `Strengthen problem-solving speed & accuracy on "${wt.topic}" with targeted medium practice.`,
+        matchedLecture: matchedLecture
+          ? {
+              id: matchedLecture._id.toString(),
+              title: matchedLecture.title,
+              chapterTitle:
+                (matchedLecture.chapterId as any)?.title || wt.chapter,
+              duration: matchedLecture.duration,
+              hasVideoLink: Boolean(
+                matchedLecture.youtubeUrl || matchedLecture.playlistUrl,
+              ),
+            }
+          : null,
+        practiceDrill: {
+          className: wt.className || studentClass,
+          subject: wt.subject,
+          chapter: wt.chapter || 'All Chapters',
+          topic: wt.topic,
+          difficulty: recommendedDifficulty,
+        },
+      };
+    });
+
     return {
-      overallReadiness,
+      overallReadiness: overallPerformancePercentage,
+      overallPerformancePercentage,
+      learningLevel,
       totalQuizzes: quizzes.length,
       completedLectures: progress.filter((p) => p.completed).length,
       subjectAverages,
       strongSubjects: subjectAverages.filter((s) => s.score >= 70),
       weakSubjects: subjectAverages.filter((s) => s.score < 70),
-      weakTopics: weaknesses,
+      strongTopics,
+      moderateTopics,
+      weakTopics,
+      allTopicDiagnostics: enrichedTopics,
+      targetedPreparationPlan,
+      personalizedPapers,
     };
   }
 
@@ -545,16 +857,358 @@ Return STRICT JSON:
       };
     }
 
+    const report = await this.getWeaknessReport(userId);
     const summaryText = quizzes
       .slice(0, 10)
-      .map((q) => `${q.subject} (${q.chapter}): ${q.percentage}%`)
+      .map(
+        (q) =>
+          `${q.subject} (${q.chapter}): ${q.percentage}% [${q.learningLevel || classifyLearningLevel(q.percentage)}]`,
+      )
       .join('; ');
 
+    const weakList = report.weakTopics
+      .slice(0, 6)
+      .map((w: any) => `${w.subject} - ${w.topic} (${w.accuracy}%)`)
+      .join(', ');
+
     const aiInsight = await this.gemini.generate({
-      prompt: `Analyze these student quiz results: ${summaryText}.
-Provide 1 personalized motivational study recommendation per weak area.`,
+      prompt: `Analyze this student's performance:
+Overall Performance: ${report.overallPerformancePercentage}% (${report.learningLevel})
+Recent Quizzes: ${summaryText}
+Weak Topics Ranked by Priority: ${weakList || 'None flagged below 80%'}
+Provide a concise, structured 3-step recovery plan tailored to their learning level (${report.learningLevel}) with actionable revision advice per weak topic.`,
     });
 
     return { ok: true, aiSummary: aiInsight };
+  }
+
+  // 6. CASE-BASED & PERSONALIZED QUESTION PAPER GENERATOR
+  getPaperCategories() {
+    return {
+      categories: PAPER_CATEGORIES,
+      difficulties: DIFFICULTY_LEVELS,
+      learningLevels: [
+        {
+          id: 'Beginner',
+          range: '< 50%',
+          description:
+            'Foundational concept-building questions, definitions, and guided numericals.',
+        },
+        {
+          id: 'Intermediate',
+          range: '50% – 79%',
+          description:
+            'Mixed conceptual reasoning, application questions, and board-level numericals.',
+        },
+        {
+          id: 'Advanced',
+          range: '>= 80%',
+          description:
+            'Exam-level challenge with analytical MCQs, derivations, and complex board problems.',
+        },
+      ],
+    };
+  }
+
+  async generateCasePaper(
+    userId: string,
+    body: {
+      className: string;
+      boardName?: string;
+      subjectName: string;
+      category?: string;
+      difficulty?: string;
+      selectedChapters?: string[];
+      chapters?: string;
+      mcqCount?: number;
+      shortCount?: number;
+      longCount?: number;
+      totalMarks?: number;
+      timeAllowed?: string;
+      teacherPrompt?: string;
+      savePaper?: boolean;
+    },
+  ) {
+    const category = normalizeCategory(body.category);
+    const difficulty = normalizeDifficulty(body.difficulty);
+
+    let weakTopicsForCase: string[] = [];
+    if (category === 'WEAK_TOPICS_FOCUS') {
+      const userWeak = await this.weaknessModel
+        .find({ userId, subject: body.subjectName, accuracy: { $lt: 80 } })
+        .sort({ priorityScore: -1, accuracy: 1 })
+        .limit(5)
+        .lean();
+      weakTopicsForCase = userWeak.map((w) => w.topic);
+    }
+
+    const generated = await this.syllabusPaper.generateStructuredPaper({
+      className: body.className || 'Class 9',
+      boardName: body.boardName || 'FBISE',
+      subjectName: body.subjectName || 'Physics',
+      category,
+      difficulty,
+      selectedChapters: body.selectedChapters,
+      chaptersText: body.chapters,
+      mcqCount: body.mcqCount,
+      shortCount: body.shortCount,
+      longCount: body.longCount,
+      totalMarks: body.totalMarks,
+      timeAllowed: body.timeAllowed,
+      teacherPrompt: body.teacherPrompt,
+      personalization:
+        category === 'WEAK_TOPICS_FOCUS' && weakTopicsForCase.length > 0
+          ? {
+              enabled: true,
+              performancePercentage: 55,
+              learningLevel: 'Intermediate',
+              weakTopics: weakTopicsForCase,
+              weakTopicWeightage: 70,
+            }
+          : undefined,
+    });
+
+    const saved = await this.genPaperModel.create({
+      userId: new Types.ObjectId(userId),
+      title: generated.paperContent.title,
+      className: generated.className,
+      boardName: generated.boardName,
+      subjectName: generated.subjectName,
+      chapters: generated.chaptersLabel,
+      category: generated.category,
+      difficulty: generated.difficulty,
+      totalMarks: generated.totalMarks,
+      timeAllowed: generated.timeAllowed,
+      mcqCount: generated.mcqCount,
+      shortCount: generated.shortCount,
+      longCount: generated.longCount,
+      teacherPrompt: body.teacherPrompt || '',
+      paperContent: generated.paperContent,
+      isPersonalized: false,
+      personalizationMeta: null,
+      syllabusValidation: generated.syllabusValidation,
+      isPublished: false,
+    });
+
+    return { ok: true, paper: saved };
+  }
+
+  async generatePersonalizedPaper(
+    userId: string,
+    body: {
+      className?: string;
+      boardName?: string;
+      subjectName?: string;
+      category?: string;
+      selectedChapters?: string[];
+      chapters?: string;
+      mcqCount?: number;
+      shortCount?: number;
+      longCount?: number;
+      weakTopicWeightage?: number;
+      useManualOverride?: boolean;
+      manualPerformancePercentage?: number;
+      manualLearningLevel?: string;
+      manualWeakTopics?: string[] | string;
+    },
+  ) {
+    const profile = await this.profileModel.findOne({ userId }).lean();
+    const className = body.className || profile?.className || 'Class 9';
+    const boardName = body.boardName || profile?.boardName || 'FBISE';
+    const subjectName =
+      body.subjectName || (profile?.subjects && profile.subjects[0]) || 'Physics';
+
+    let performancePercentage = 0;
+    let learningLevel: 'Beginner' | 'Intermediate' | 'Advanced' = 'Beginner';
+    let weakTopics: string[] = [];
+    let strongTopics: string[] = [];
+    let dataSource = 'STORED_PERFORMANCE';
+
+    if (body.useManualOverride) {
+      dataSource = 'MANUAL_OVERRIDE';
+      performancePercentage = Math.max(
+        0,
+        Math.min(100, Number(body.manualPerformancePercentage ?? 45)),
+      );
+      const rawLevel = (body.manualLearningLevel || '').trim();
+      learningLevel =
+        rawLevel === 'Beginner' ||
+        rawLevel === 'Intermediate' ||
+        rawLevel === 'Advanced'
+          ? rawLevel
+          : classifyLearningLevel(performancePercentage);
+
+      weakTopics = Array.isArray(body.manualWeakTopics)
+        ? body.manualWeakTopics.map((s) => String(s).trim()).filter(Boolean)
+        : String(body.manualWeakTopics || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+    } else {
+      const [subjectQuizzes, allQuizzes, subjectWeaknesses, allWeaknesses] =
+        await Promise.all([
+          this.quizModel
+            .find({ userId, subject: subjectName })
+            .sort({ createdAt: -1 })
+            .lean(),
+          this.quizModel.find({ userId }).sort({ createdAt: -1 }).lean(),
+          this.weaknessModel
+            .find({ userId, subject: subjectName })
+            .sort({ priorityScore: -1, accuracy: 1 })
+            .lean(),
+          this.weaknessModel
+            .find({ userId })
+            .sort({ priorityScore: -1, accuracy: 1 })
+            .lean(),
+        ]);
+
+      const targetQuizzes =
+        subjectQuizzes.length > 0 ? subjectQuizzes : allQuizzes;
+      const targetWeaknesses =
+        subjectWeaknesses.length > 0 ? subjectWeaknesses : allWeaknesses;
+
+      if (targetQuizzes.length > 0) {
+        performancePercentage = Math.round(
+          targetQuizzes.reduce((acc, q) => acc + (q.percentage || 0), 0) /
+            targetQuizzes.length,
+        );
+        learningLevel = classifyLearningLevel(performancePercentage);
+        weakTopics = targetWeaknesses
+          .filter((w: any) => w.accuracy < 80)
+          .slice(0, 6)
+          .map((w: any) => w.topic);
+        strongTopics = targetWeaknesses
+          .filter((w: any) => w.accuracy >= 80)
+          .slice(0, 4)
+          .map((w: any) => w.topic);
+      } else {
+        dataSource = 'SYLLABUS_BASELINE';
+        performancePercentage = 50;
+        learningLevel = 'Intermediate';
+      }
+    }
+
+    const difficulty =
+      learningLevel === 'Beginner'
+        ? 'EASY'
+        : learningLevel === 'Intermediate'
+          ? 'MEDIUM'
+          : 'HARD';
+
+    const category = normalizeCategory(body.category || 'WEAK_TOPICS_FOCUS');
+    const weakTopicWeightage = Math.min(
+      75,
+      Math.max(60, Number(body.weakTopicWeightage) || 70),
+    );
+
+    const generated = await this.syllabusPaper.generateStructuredPaper({
+      className,
+      boardName,
+      subjectName,
+      category,
+      difficulty,
+      selectedChapters: body.selectedChapters,
+      chaptersText: body.chapters,
+      mcqCount: body.mcqCount || 10,
+      shortCount: body.shortCount || 6,
+      longCount: body.longCount || 2,
+      personalization: {
+        enabled: true,
+        performancePercentage,
+        learningLevel,
+        weakTopics,
+        strongTopics,
+        weakTopicWeightage,
+      },
+    });
+
+    const personalizationMeta = {
+      dataSource,
+      performancePercentage,
+      learningLevel,
+      targetWeakTopics: weakTopics,
+      strongTopics,
+      targetWeakTopicWeightage: weakTopicWeightage,
+      actualWeakTopicWeightage:
+        generated.syllabusValidation.weakTopicFocusPercentage,
+    };
+
+    const saved = await this.genPaperModel.create({
+      userId: new Types.ObjectId(userId),
+      title: `Personalized ${learningLevel} Paper: ${generated.className} ${generated.subjectName}`,
+      className: generated.className,
+      boardName: generated.boardName,
+      subjectName: generated.subjectName,
+      chapters: generated.chaptersLabel,
+      category: generated.category,
+      difficulty: generated.difficulty,
+      totalMarks: generated.totalMarks,
+      timeAllowed: generated.timeAllowed,
+      mcqCount: generated.mcqCount,
+      shortCount: generated.shortCount,
+      longCount: generated.longCount,
+      teacherPrompt: `Personalized for ${learningLevel} (${performancePercentage}%)`,
+      paperContent: generated.paperContent,
+      isPersonalized: true,
+      personalizationMeta,
+      syllabusValidation: generated.syllabusValidation,
+      isPublished: false,
+    });
+
+    return { ok: true, paper: saved };
+  }
+
+  async getMyPersonalizedPapers(userId: string) {
+    return this.genPaperModel
+      .find({ userId: new Types.ObjectId(userId) })
+      .sort({ createdAt: -1 })
+      .limit(25)
+      .lean();
+  }
+
+  async submitPaperAttempt(
+    userId: string,
+    paperId: string,
+    body: { answers?: Record<string, number>; timeTakenSeconds?: number },
+  ) {
+    if (!Types.ObjectId.isValid(paperId)) {
+      throw new BadRequestException('Invalid paper ID.');
+    }
+    const paper = await this.genPaperModel.findById(paperId).lean();
+    if (!paper) {
+      throw new NotFoundException('Question paper not found.');
+    }
+
+    const mcqs: any[] = paper.paperContent?.sectionA_mcqs || [];
+    if (mcqs.length === 0) {
+      throw new BadRequestException('This paper has no interactive MCQs to submit.');
+    }
+
+    const questions = mcqs.map((m, idx) => ({
+      id: m.id || `mcq-${idx + 1}`,
+      question: m.question,
+      options: m.options || [],
+      correctIndex: Number(m.correctIndex) || 0,
+      chapter: m.chapter || paper.chapters || 'General',
+      topic: m.topic || m.chapter || paper.subjectName,
+      difficulty: m.difficulty || paper.difficulty || 'MEDIUM',
+      explanation: m.explanation || '',
+    }));
+
+    return this.submitQuiz(userId, {
+      className: paper.className,
+      board: paper.boardName,
+      subject: paper.subjectName,
+      chapter: paper.chapters || 'All Chapters',
+      difficulty: paper.difficulty || 'MEDIUM',
+      questionType: paper.isPersonalized
+        ? 'Personalized Paper MCQs'
+        : `Case Paper (${paper.category})`,
+      timeTakenSeconds: Number(body.timeTakenSeconds) || 0,
+      questions,
+      answers: body.answers || {},
+      sourceType: paper.isPersonalized ? 'PERSONALIZED_PAPER' : 'CASE_PAPER',
+      paperId: paper._id.toString(),
+    });
   }
 }

@@ -69,7 +69,16 @@ export class GeminiService {
 
     if (expectJson) {
       const cleaned = text.replace(/```json|```/g, '').trim();
-      return JSON.parse(cleaned);
+      try {
+        return JSON.parse(cleaned);
+      } catch {
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace > firstBrace) {
+          return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+        }
+        throw new Error('Failed to parse JSON response from Gemini AI.');
+      }
     }
     return text;
   }

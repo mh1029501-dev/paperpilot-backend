@@ -32,12 +32,18 @@ import {
   GeneratedPaperDocument,
 } from '../schemas/schemas';
 import { GeminiService } from '../ai/gemini.service';
+import {
+  SyllabusPaperService,
+  normalizeCategory,
+  normalizeDifficulty,
+} from '../ai/syllabus-paper.service';
 
 @Injectable()
 export class AdminService {
   constructor(
     private config: ConfigService,
     private gemini: GeminiService,
+    private syllabusPaper: SyllabusPaperService,
     @InjectModel(User.name) private userModel: Model<UserDocument>,
     @InjectModel(StudentProfile.name)
     private profileModel: Model<StudentProfileDocument>,
@@ -489,11 +495,14 @@ Return STRICT JSON:
     return { ok: true };
   }
 
-  // 3. NEW FEATURE: AI PAPER GENERATION FOR TEACHERS/ADMIN
+  // 3. CASE-BASED AI PAPER GENERATION FOR TEACHERS/ADMIN (Strictly Syllabus Grounded)
   async generateExamPaperWithAi(body: {
     className: string;
     boardName: string;
     subjectName: string;
+    category?: string;
+    difficulty?: string;
+    selectedChapters?: string[];
     chapters?: string;
     totalMarks: number;
     timeAllowed?: string;
@@ -502,45 +511,32 @@ Return STRICT JSON:
     longCount: number;
     teacherPrompt?: string;
   }) {
-    const mcqCount = Math.max(0, Math.min(30, Number(body.mcqCount) || 12));
-    const shortCount = Math.max(0, Math.min(20, Number(body.shortCount) || 8));
-    const longCount = Math.max(0, Math.min(10, Number(body.longCount) || 3));
-
-    const prompt = `You are a Pakistani Board Exam Paper Setter (${body.boardName || 'FBISE'}).
-Generate a complete, authentic board exam question paper strictly following this teacher pattern:
-- Class: ${body.className}
-- Subject/Book: ${body.subjectName}
-- Chapters Scope: ${body.chapters || 'Full Syllabus'}
-- Total Marks: ${body.totalMarks || 65}
-- Time Allowed: ${body.timeAllowed || '2 Hours 30 Mins'}
-- Section A: ${mcqCount} Multiple Choice Questions (1 mark each)
-- Section B: ${shortCount} Short Questions (3 marks each)
-- Section C: ${longCount} Long / Essay / Numerical Questions (5-8 marks each)
-- Special Teacher Instructions: ${body.teacherPrompt || 'Focus on important board exam topics and conceptual clarity.'}
-
-Return STRICT JSON:
-{
-  "title": "Suggested Exam Paper Title",
-  "instructions": "General exam instructions for students",
-  "sectionA_mcqs": [
-    { "number": 1, "question": "MCQ text", "options": ["Opt A", "Opt B", "Opt C", "Opt D"], "correctAnswer": "Opt A", "marks": 1 }
-  ],
-  "sectionB_short": [
-    { "number": 1, "question": "Short question text", "marks": 3 }
-  ],
-  "sectionC_long": [
-    { "number": 1, "question": "Long question text", "marks": 5 }
-  ]
-}`;
-
-    const paperContent = await this.gemini.generate({
-      prompt,
-      expectJson: true,
+    const generated = await this.syllabusPaper.generateStructuredPaper({
+      className: body.className || 'Class 9',
+      boardName: body.boardName || 'FBISE',
+      subjectName: body.subjectName || 'Physics',
+      category: normalizeCategory(body.category),
+      difficulty: normalizeDifficulty(body.difficulty),
+      selectedChapters: body.selectedChapters,
+      chaptersText: body.chapters,
+      totalMarks: body.totalMarks,
+      timeAllowed: body.timeAllowed,
+      mcqCount: body.mcqCount,
+      shortCount: body.shortCount,
+      longCount: body.longCount,
+      teacherPrompt: body.teacherPrompt,
     });
 
     return {
       ok: true,
-      paperContent,
+      paperContent: generated.paperContent,
+      syllabusValidation: generated.syllabusValidation,
+      meta: {
+        category: generated.category,
+        difficulty: generated.difficulty,
+        chapters: generated.chaptersLabel,
+        totalMarks: generated.totalMarks,
+      },
     };
   }
 
@@ -550,11 +546,16 @@ Return STRICT JSON:
     }
 
     const saved = await this.genPaperModel.create({
+      userId: null,
       title: body.title,
       className: body.className || 'Class 9',
       boardName: body.boardName || 'FBISE',
       subjectName: body.subjectName || 'Physics',
       chapters: body.chapters || 'All Chapters',
+      category: normalizeCategory(body.category || body.paperContent?.category),
+      difficulty: normalizeDifficulty(
+        body.difficulty || body.paperContent?.difficulty,
+      ),
       totalMarks: Number(body.totalMarks) || 65,
       timeAllowed: body.timeAllowed || '2 Hours 30 Mins',
       mcqCount: Number(body.mcqCount) || 0,
@@ -562,6 +563,8 @@ Return STRICT JSON:
       longCount: Number(body.longCount) || 0,
       teacherPrompt: body.teacherPrompt || '',
       paperContent: body.paperContent,
+      isPersonalized: false,
+      syllabusValidation: body.syllabusValidation || null,
       isPublished: body.isPublished !== false,
     });
 
@@ -569,7 +572,10 @@ Return STRICT JSON:
   }
 
   async getGeneratedPapersAdmin() {
-    return this.genPaperModel.find().sort({ createdAt: -1 }).lean();
+    return this.genPaperModel
+      .find({ isPersonalized: { $ne: true } })
+      .sort({ createdAt: -1 })
+      .lean();
   }
 
   async toggleGeneratedPaper(id: string) {

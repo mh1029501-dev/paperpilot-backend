@@ -1,7 +1,8 @@
 import { Controller, Get, Req, UseGuards } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
-import { Model } from 'mongoose';
+import { Model, Types } from 'mongoose';
 import { JwtAuthGuard } from '../auth/guards';
+import { classifyLearningLevel } from '../ai/syllabus-paper.service';
 import {
   StudentProfile,
   StudentProfileDocument,
@@ -49,8 +50,9 @@ export class DashboardController {
       totalPublishedLectures,
       quizAttempts,
       paperAnalyses,
-      weakTopics,
+      topicReports,
       publishedPapers,
+      personalizedPapers,
     ] = await Promise.all([
       this.profileModel.findOne({ userId }).lean(),
       this.progressModel
@@ -61,11 +63,19 @@ export class DashboardController {
       this.lectureModel.countDocuments({ isPublished: true }),
       this.quizModel.find({ userId }).sort({ createdAt: -1 }).lean(),
       this.analysisModel.find({ userId }).sort({ createdAt: -1 }).lean(),
-      this.weaknessModel.find({ userId }).sort({ accuracy: 1 }).lean(),
+      this.weaknessModel
+        .find({ userId })
+        .sort({ priorityScore: -1, accuracy: 1 })
+        .lean(),
       this.genPaperModel
-        .find({ isPublished: true })
+        .find({ isPublished: true, isPersonalized: { $ne: true } })
         .sort({ createdAt: -1 })
         .limit(6)
+        .lean(),
+      this.genPaperModel
+        .find({ userId: new Types.ObjectId(userId) })
+        .sort({ createdAt: -1 })
+        .limit(5)
         .lean(),
     ]);
 
@@ -81,6 +91,7 @@ export class DashboardController {
               completedQuizzes,
           )
         : 0;
+    const learningLevel = classifyLearningLevel(avgQuizScore);
 
     const lectureRatio =
       totalPublishedLectures > 0
@@ -91,6 +102,9 @@ export class DashboardController {
         ? Math.round((lectureRatio + avgQuizScore) / 2)
         : 0;
 
+    const strongTopics = topicReports.filter((w: any) => w.accuracy >= 80);
+    const weakTopics = topicReports.filter((w: any) => w.accuracy < 80);
+
     return {
       user: req.user,
       profile: profile || null,
@@ -99,15 +113,20 @@ export class DashboardController {
         totalPublishedLectures,
         completedQuizzes,
         avgQuizScore,
+        learningLevel,
         pastPapersAnalyzed: paperAnalyses.length,
-        weakTopicsCount: weakTopics.filter((w: any) => w.accuracy < 70).length,
+        weakTopicsCount: weakTopics.length,
+        strongTopicsCount: strongTopics.length,
+        personalizedPapersCount: personalizedPapers.length,
         overallProgress,
       },
       recentQuizzes: quizAttempts.slice(0, 4),
       recentLectures: lectureProgress.slice(0, 4),
       recentAnalyses: paperAnalyses.slice(0, 3),
-      weakTopics: weakTopics.slice(0, 4),
+      weakTopics: weakTopics.slice(0, 5),
+      strongTopics: strongTopics.slice(0, 5),
       publishedPapers,
+      personalizedPapers,
     };
   }
 }

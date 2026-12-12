@@ -340,6 +340,30 @@ export class QuizAttempt {
 
   @Prop({ default: 0 })
   timeTakenSeconds: number;
+
+  @Prop({
+    enum: ['Beginner', 'Intermediate', 'Advanced'],
+    default: 'Beginner',
+  })
+  learningLevel: string;
+
+  @Prop({ type: [Object], default: [] })
+  chapterBreakdown: Record<string, any>[];
+
+  @Prop({ type: [Object], default: [] })
+  topicBreakdown: Record<string, any>[];
+
+  @Prop({ type: [String], default: [] })
+  strongTopics: string[];
+
+  @Prop({ type: [String], default: [] })
+  weakTopics: string[];
+
+  @Prop({ default: 'AI_QUIZ' })
+  sourceType: string;
+
+  @Prop({ type: Types.ObjectId, ref: 'GeneratedPaper', default: null })
+  paperId: Types.ObjectId | null;
 }
 export type QuizAttemptDocument = HydratedDocument<QuizAttempt>;
 export const QuizAttemptSchema = SchemaFactory.createForClass(QuizAttempt);
@@ -348,6 +372,9 @@ export const QuizAttemptSchema = SchemaFactory.createForClass(QuizAttempt);
 export class WeaknessReport {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   userId: Types.ObjectId;
+
+  @Prop({ default: 'Class 9' })
+  className: string;
 
   @Prop({ required: true })
   subject: string;
@@ -361,11 +388,29 @@ export class WeaknessReport {
   @Prop({ required: true })
   accuracy: number;
 
+  @Prop({ default: 0 })
+  questionsAttempted: number;
+
+  @Prop({ default: 0 })
+  correctCount: number;
+
+  @Prop({ default: 0 })
+  wrongCount: number;
+
+  @Prop({ enum: ['Weak', 'Moderate', 'Strong'], default: 'Weak' })
+  status: string;
+
+  @Prop({ default: 0 })
+  priorityScore: number;
+
   @Prop({ default: 'Needs Revision' })
   pattern: string;
 
   @Prop({ default: '' })
   recommendation: string;
+
+  @Prop({ default: Date.now })
+  lastTestedAt: Date;
 }
 export type WeaknessReportDocument = HydratedDocument<WeaknessReport>;
 export const WeaknessReportSchema = SchemaFactory.createForClass(WeaknessReport);
@@ -396,9 +441,12 @@ export class UploadedFile {
 export type UploadedFileDocument = HydratedDocument<UploadedFile>;
 export const UploadedFileSchema = SchemaFactory.createForClass(UploadedFile);
 
-// NEW: AI Generated Papers by Admin/Teacher -> Published to Student Dashboard
+// NEW: AI Generated Papers by Admin/Teacher OR Personalized Student Papers
 @Schema({ timestamps: true })
 export class GeneratedPaper {
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null, index: true })
+  userId: Types.ObjectId | null;
+
   @Prop({ required: true, trim: true })
   title: string;
 
@@ -413,6 +461,21 @@ export class GeneratedPaper {
 
   @Prop({ default: 'All Chapters' })
   chapters: string;
+
+  @Prop({
+    enum: [
+      'BOARD_PATTERN',
+      'SHORT_SYLLABUS',
+      'CHAPTER_WISE',
+      'WEAK_TOPICS_FOCUS',
+      'FULL_BOOK_MOCK',
+    ],
+    default: 'BOARD_PATTERN',
+  })
+  category: string;
+
+  @Prop({ enum: ['EASY', 'MEDIUM', 'HARD'], default: 'MEDIUM' })
+  difficulty: string;
 
   @Prop({ default: 65 })
   totalMarks: number;
@@ -434,6 +497,15 @@ export class GeneratedPaper {
 
   @Prop({ type: Object, required: true })
   paperContent: Record<string, any>;
+
+  @Prop({ default: false })
+  isPersonalized: boolean;
+
+  @Prop({ type: Object, default: null })
+  personalizationMeta: Record<string, any> | null;
+
+  @Prop({ type: Object, default: null })
+  syllabusValidation: Record<string, any> | null;
 
   @Prop({ default: true })
   isPublished: boolean;

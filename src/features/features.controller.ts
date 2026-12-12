@@ -106,6 +106,36 @@ export class FeaturesController {
     return this.featuresService.getPublishedGeneratedPapers(className);
   }
 
+  // Case-Based & Personalized AI Question Paper Generator
+  @Get('papers/categories')
+  getPaperCategories() {
+    return this.featuresService.getPaperCategories();
+  }
+
+  @Post('papers/generate-case')
+  generateCasePaper(@Req() req: any, @Body() body: any) {
+    return this.featuresService.generateCasePaper(req.user.id, body);
+  }
+
+  @Post('papers/personalized/generate')
+  generatePersonalizedPaper(@Req() req: any, @Body() body: any) {
+    return this.featuresService.generatePersonalizedPaper(req.user.id, body);
+  }
+
+  @Get('papers/personalized')
+  getMyPersonalizedPapers(@Req() req: any) {
+    return this.featuresService.getMyPersonalizedPapers(req.user.id);
+  }
+
+  @Post('papers/personalized/:id/submit')
+  submitPaperAttempt(
+    @Req() req: any,
+    @Param('id') id: string,
+    @Body() body: any,
+  ) {
+    return this.featuresService.submitPaperAttempt(req.user.id, id, body);
+  }
+
   // Weakness Detection
   @Get('weakness')
   getWeakness(@Req() req: any) {
