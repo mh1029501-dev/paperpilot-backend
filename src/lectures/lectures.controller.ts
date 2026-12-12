@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
   Param,
@@ -33,6 +34,49 @@ export class LecturesController {
   @Get('curriculum')
   getCurriculum(@Req() req: any, @Query('className') className?: string) {
     return this.lecturesService.getStudentCurriculum(req.user.id, className);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get('by-chapter/:chapterId')
+  getLecturesByChapter(@Param('chapterId') chapterId: string) {
+    return this.lecturesService.getLecturesByChapter(chapterId);
+  }
+
+  // ===== ADMIN RECORDED LECTURES CRUD =====
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
+  @Get('admin')
+  getAdminLectures(
+    @Query('classId') classId?: string,
+    @Query('subjectId') subjectId?: string,
+    @Query('chapterId') chapterId?: string,
+  ) {
+    return this.lecturesService.getAdminLectures({
+      classId,
+      subjectId,
+      chapterId,
+    });
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
+  @Post('admin')
+  createAdminLecture(@Body() body: any) {
+    return this.lecturesService.createAdminLecture(body);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
+  @Put('admin/:id')
+  updateAdminLecture(@Param('id') id: string, @Body() body: any) {
+    return this.lecturesService.updateAdminLecture(id, body);
+  }
+
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles('ADMIN')
+  @Delete('admin/:id')
+  deleteAdminLecture(@Param('id') id: string) {
+    return this.lecturesService.deleteAdminLecture(id);
   }
 
   @UseGuards(JwtAuthGuard)

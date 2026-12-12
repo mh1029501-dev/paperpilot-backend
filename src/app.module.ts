@@ -11,6 +11,7 @@ import { DashboardModule } from './dashboard/dashboard.module';
 import { LecturesModule } from './lectures/lectures.module';
 import { AdminModule } from './admin/admin.module';
 import { FeaturesModule } from './features/features.module';
+import { BooksModule } from './books/books.module';
 import { HealthController } from './health/health.controller';
 
 @Module({
@@ -39,6 +40,7 @@ import { HealthController } from './health/health.controller';
     LecturesModule,
     AdminModule,
     FeaturesModule,
+    BooksModule,
   ],
   controllers: [HealthController],
 })

@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
@@ -103,6 +107,8 @@ export class LecturesService {
                 title: `${cls.name} ${subj.name} - Ch ${chNum}: ${chTitle}`,
                 description: `Recorded lecture and board preparation for ${chTitle}.`,
                 youtubeUrl: '',
+                videoUrl: '',
+                videoSource: 'YOUTUBE',
                 playlistUrl: '',
                 duration: '30:00',
                 instructor: 'PaperPilot Faculty',
@@ -131,7 +137,6 @@ export class LecturesService {
   }
 
   async getStudentCurriculum(userId: string, selectedClassName?: string) {
-    // Auto-ensure Class 9, 10, 11, 12 all exist!
     const classCount = await this.classModel.countDocuments();
     if (classCount < 4) {
       await this.seedFullCurriculum();
@@ -171,7 +176,9 @@ export class LecturesService {
         progressPercent: prog?.progressPercent || 0,
         completed: prog?.completed || false,
         lastWatchedAt: prog?.lastWatchedAt || null,
-        hasVideoLink: Boolean(lec.youtubeUrl || lec.playlistUrl),
+        hasVideoLink: Boolean(
+          lec.youtubeUrl || lec.videoUrl || lec.playlistUrl,
+        ),
       });
       lectureByChapter.set(key, arr);
     }
@@ -195,6 +202,9 @@ export class LecturesService {
                 overview: ch.overview || '',
                 topics: ch.topics || [],
                 importantTopics: ch.importantTopics || [],
+                bookId: ch.bookId ? ch.bookId.toString() : null,
+                analysisStatus: ch.analysisStatus || 'PENDING',
+                isAnalysisPublished: Boolean(ch.isAnalysisPublished),
                 lectures: chLectures,
                 completed:
                   chLectures.length > 0 && completedCount === chLectures.length,
@@ -291,7 +301,179 @@ export class LecturesService {
     };
   }
 
-  // Student asks AI to identify most important exam topics for a selected Book & Chapter
+  async getLecturesByChapter(chapterId: string): Promise<any> {
+    if (!Types.ObjectId.isValid(chapterId)) {
+      throw new BadRequestException('Invalid chapter ID.');
+    }
+    const lectures = await this.lectureModel
+      .find({ chapterId: new Types.ObjectId(chapterId), isPublished: true })
+      .sort({ createdAt: 1 })
+      .lean();
+
+    return {
+      lectures: lectures.map((lec) => ({
+        ...lec,
+        id: lec._id.toString(),
+        hasVideoLink: Boolean(
+          lec.youtubeUrl || lec.videoUrl || lec.playlistUrl,
+        ),
+      })),
+    };
+  }
+
+  async getAdminLectures(filters: {
+    classId?: string;
+    subjectId?: string;
+    chapterId?: string;
+  }) {
+    const query: any = {};
+    if (filters.classId && Types.ObjectId.isValid(filters.classId)) {
+      query.classId = new Types.ObjectId(filters.classId);
+    }
+    if (filters.subjectId && Types.ObjectId.isValid(filters.subjectId)) {
+      query.subjectId = new Types.ObjectId(filters.subjectId);
+    }
+    if (filters.chapterId && Types.ObjectId.isValid(filters.chapterId)) {
+      query.chapterId = new Types.ObjectId(filters.chapterId);
+    }
+
+    const lectures = await this.lectureModel
+      .find(query)
+      .populate('classId', 'name')
+      .populate('subjectId', 'name')
+      .populate('chapterId', 'number title')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return {
+      lectures: lectures.map((lec: any) => ({
+        id: lec._id.toString(),
+        title: lec.title,
+        description: lec.description || '',
+        youtubeUrl: lec.youtubeUrl || '',
+        videoUrl: lec.videoUrl || '',
+        cloudinaryPublicId: lec.cloudinaryPublicId || '',
+        videoSource: lec.videoSource || 'YOUTUBE',
+        playlistUrl: lec.playlistUrl || '',
+        thumbnailUrl: lec.thumbnailUrl || '',
+        duration: lec.duration || '25:00',
+        instructor: lec.instructor || 'PaperPilot Faculty',
+        topic: lec.topic || '',
+        notes: lec.notes || '',
+        isPublished: Boolean(lec.isPublished),
+        classId: lec.classId?._id?.toString() || lec.classId?.toString() || '',
+        className: lec.classId?.name || '',
+        subjectId:
+          lec.subjectId?._id?.toString() || lec.subjectId?.toString() || '',
+        subjectName: lec.subjectId?.name || '',
+        chapterId:
+          lec.chapterId?._id?.toString() || lec.chapterId?.toString() || '',
+        chapterNumber: lec.chapterId?.number || 0,
+        chapterTitle: lec.chapterId?.title || '',
+        hasVideoLink: Boolean(
+          lec.youtubeUrl || lec.videoUrl || lec.playlistUrl,
+        ),
+        createdAt: lec.createdAt,
+      })),
+    };
+  }
+
+  async createAdminLecture(body: any): Promise<any> {
+    if (!body?.title?.trim()) {
+      throw new BadRequestException('Lecture title is required.');
+    }
+    if (
+      !Types.ObjectId.isValid(body.classId) ||
+      !Types.ObjectId.isValid(body.subjectId) ||
+      !Types.ObjectId.isValid(body.chapterId)
+    ) {
+      throw new BadRequestException(
+        'Valid classId, subjectId, and chapterId are required.',
+      );
+    }
+
+    const rawUrl = (body.videoUrl || body.youtubeUrl || '').trim();
+    const isYouTube = /youtube\.com|youtu\.be/i.test(rawUrl);
+    const videoSource =
+      body.videoSource ||
+      (body.cloudinaryPublicId ? 'UPLOAD' : isYouTube ? 'YOUTUBE' : 'URL');
+
+    const created = await this.lectureModel.create({
+      title: body.title.trim(),
+      description: (body.description || '').trim(),
+      youtubeUrl: isYouTube ? rawUrl : (body.youtubeUrl || '').trim(),
+      videoUrl: !isYouTube ? rawUrl : (body.videoUrl || '').trim(),
+      cloudinaryPublicId: (body.cloudinaryPublicId || '').trim(),
+      videoSource,
+      playlistUrl: (body.playlistUrl || '').trim(),
+      thumbnailUrl: (body.thumbnailUrl || '').trim(),
+      duration: (body.duration || '25:00').trim(),
+      instructor: (body.instructor || 'PaperPilot Faculty').trim(),
+      classId: new Types.ObjectId(body.classId),
+      subjectId: new Types.ObjectId(body.subjectId),
+      chapterId: new Types.ObjectId(body.chapterId),
+      topic: (body.topic || '').trim(),
+      notes: (body.notes || '').trim(),
+      isPublished: body.isPublished !== undefined ? Boolean(body.isPublished) : true,
+    });
+
+    return { ok: true, lecture: created };
+  }
+
+  async updateAdminLecture(lectureId: string, body: any): Promise<any> {
+    if (!Types.ObjectId.isValid(lectureId)) {
+      throw new BadRequestException('Invalid lecture ID.');
+    }
+
+    const update: any = {};
+    if (body.title !== undefined) update.title = String(body.title).trim();
+    if (body.description !== undefined)
+      update.description = String(body.description).trim();
+    if (body.youtubeUrl !== undefined)
+      update.youtubeUrl = String(body.youtubeUrl).trim();
+    if (body.videoUrl !== undefined)
+      update.videoUrl = String(body.videoUrl).trim();
+    if (body.cloudinaryPublicId !== undefined)
+      update.cloudinaryPublicId = String(body.cloudinaryPublicId).trim();
+    if (body.videoSource !== undefined) update.videoSource = body.videoSource;
+    if (body.playlistUrl !== undefined)
+      update.playlistUrl = String(body.playlistUrl).trim();
+    if (body.thumbnailUrl !== undefined)
+      update.thumbnailUrl = String(body.thumbnailUrl).trim();
+    if (body.duration !== undefined)
+      update.duration = String(body.duration).trim();
+    if (body.instructor !== undefined)
+      update.instructor = String(body.instructor).trim();
+    if (body.topic !== undefined) update.topic = String(body.topic).trim();
+    if (body.notes !== undefined) update.notes = String(body.notes).trim();
+    if (body.isPublished !== undefined)
+      update.isPublished = Boolean(body.isPublished);
+    if (body.classId && Types.ObjectId.isValid(body.classId))
+      update.classId = new Types.ObjectId(body.classId);
+    if (body.subjectId && Types.ObjectId.isValid(body.subjectId))
+      update.subjectId = new Types.ObjectId(body.subjectId);
+    if (body.chapterId && Types.ObjectId.isValid(body.chapterId))
+      update.chapterId = new Types.ObjectId(body.chapterId);
+
+    const updated = await this.lectureModel.findByIdAndUpdate(
+      lectureId,
+      update,
+      { new: true },
+    );
+    if (!updated) throw new NotFoundException('Lecture not found.');
+    return { ok: true, lecture: updated };
+  }
+
+  async deleteAdminLecture(lectureId: string): Promise<any> {
+    if (!Types.ObjectId.isValid(lectureId)) {
+      throw new BadRequestException('Invalid lecture ID.');
+    }
+    const deleted = await this.lectureModel.findByIdAndDelete(lectureId);
+    if (!deleted) throw new NotFoundException('Lecture not found.');
+    await this.progressModel.deleteMany({ lectureId: deleted._id });
+    return { ok: true, message: 'Lecture deleted successfully.' };
+  }
+
   async identifyImportantChapterTopics(body: {
     className: string;
     subjectName: string;
@@ -351,6 +533,9 @@ Return STRICT JSON:
       {
         ...(body.youtubeUrl !== undefined
           ? { youtubeUrl: body.youtubeUrl.trim() }
+          : {}),
+        ...(body.videoUrl !== undefined
+          ? { videoUrl: body.videoUrl.trim() }
           : {}),
         ...(body.playlistUrl !== undefined
           ? { playlistUrl: body.playlistUrl.trim() }

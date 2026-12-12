@@ -102,6 +102,65 @@ export type SubjectDocument = HydratedDocument<Subject>;
 export const SubjectSchema = SchemaFactory.createForClass(Subject);
 
 @Schema({ timestamps: true })
+export class Book {
+  @Prop({ required: true, trim: true })
+  title: string;
+
+  @Prop({ default: '' })
+  author: string;
+
+  @Prop({ default: '' })
+  edition: string;
+
+  @Prop({ default: '' })
+  description: string;
+
+  @Prop({ type: Types.ObjectId, ref: 'ClassLevel', required: true, index: true })
+  classId: Types.ObjectId;
+
+  @Prop({ type: Types.ObjectId, ref: 'Subject', required: true, index: true })
+  subjectId: Types.ObjectId;
+
+  @Prop({ type: Types.ObjectId, ref: 'EducationBoard', default: null })
+  boardId: Types.ObjectId | null;
+
+  @Prop({ required: true })
+  pdfUrl: string;
+
+  @Prop({ default: '' })
+  cloudinaryPublicId: string;
+
+  @Prop({ default: '' })
+  originalFileName: string;
+
+  @Prop({ default: 0 })
+  fileSizeBytes: number;
+
+  @Prop({ default: 0 })
+  totalPages: number;
+
+  @Prop({ default: 0 })
+  totalChapters: number;
+
+  @Prop({
+    enum: ['PENDING', 'EXTRACTED', 'FAILED'],
+    default: 'PENDING',
+  })
+  extractionStatus: string;
+
+  @Prop({ default: '' })
+  extractionError: string;
+
+  @Prop({ default: true })
+  isPublished: boolean;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  uploadedBy: Types.ObjectId | null;
+}
+export type BookDocument = HydratedDocument<Book>;
+export const BookSchema = SchemaFactory.createForClass(Book);
+
+@Schema({ timestamps: true })
 export class Chapter {
   @Prop({ required: true })
   number: number;
@@ -112,8 +171,17 @@ export class Chapter {
   @Prop({ type: Types.ObjectId, ref: 'Subject', required: true })
   subjectId: Types.ObjectId;
 
+  @Prop({ type: Types.ObjectId, ref: 'Book', default: null, index: true })
+  bookId: Types.ObjectId | null;
+
   @Prop({ default: '' })
   overview: string;
+
+  @Prop({ default: '' })
+  rawText: string;
+
+  @Prop({ default: '' })
+  pageRange: string;
 
   @Prop({ type: [String], default: [] })
   topics: string[];
@@ -123,6 +191,27 @@ export class Chapter {
 
   @Prop({ default: true })
   inShortSyllabus: boolean;
+
+  @Prop({ type: Object, default: null })
+  aiAnalysis: Record<string, any> | null;
+
+  @Prop({
+    enum: ['PENDING', 'DRAFT', 'APPROVED'],
+    default: 'PENDING',
+  })
+  analysisStatus: string;
+
+  @Prop({ default: false })
+  isAnalysisPublished: boolean;
+
+  @Prop({ type: Date, default: null })
+  analyzedAt: Date | null;
+
+  @Prop({ type: Date, default: null })
+  approvedAt: Date | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', default: null })
+  approvedBy: Types.ObjectId | null;
 }
 export type ChapterDocument = HydratedDocument<Chapter>;
 export const ChapterSchema = SchemaFactory.createForClass(Chapter);
@@ -137,6 +226,15 @@ export class RecordedLecture {
 
   @Prop({ default: '' })
   youtubeUrl: string;
+
+  @Prop({ default: '' })
+  videoUrl: string;
+
+  @Prop({ default: '' })
+  cloudinaryPublicId: string;
+
+  @Prop({ enum: ['YOUTUBE', 'UPLOAD', 'URL'], default: 'YOUTUBE' })
+  videoSource: string;
 
   @Prop({ default: '' })
   playlistUrl: string;
@@ -441,7 +539,7 @@ export class UploadedFile {
 export type UploadedFileDocument = HydratedDocument<UploadedFile>;
 export const UploadedFileSchema = SchemaFactory.createForClass(UploadedFile);
 
-// NEW: AI Generated Papers by Admin/Teacher OR Personalized Student Papers
+// AI Generated Papers by Admin/Teacher OR Personalized Student Papers
 @Schema({ timestamps: true })
 export class GeneratedPaper {
   @Prop({ type: Types.ObjectId, ref: 'User', default: null, index: true })
