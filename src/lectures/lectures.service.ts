@@ -78,7 +78,7 @@ export class LecturesService {
         for (let i = 0; i < book.chapters.length; i++) {
           const chNum = i + 1;
           const chTitle = book.chapters[i];
-          let ch = existingChapters.find((c) => c.number === chNum);
+          let ch: any = existingChapters.find((c) => c.number === chNum);
 
           if (!ch && !existingNumbers.has(chNum)) {
             ch = (

@@ -30,7 +30,7 @@ export class ProfileController {
 
   @Get()
   async getProfile(@Req() req: any) {
-    let profile = await this.profileModel
+    let profile: any = await this.profileModel
       .findOne({ userId: req.user.id })
       .lean();
     if (!profile) {
