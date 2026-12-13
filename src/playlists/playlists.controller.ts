@@ -18,6 +18,12 @@ export class PlaylistsController {
   constructor(private readonly playlistsService: PlaylistsService) {}
 
   @UseGuards(JwtAuthGuard)
+  @Get('meta')
+  getMeta(): Promise<any> {
+    return this.playlistsService.getMeta();
+  }
+
+  @UseGuards(JwtAuthGuard)
   @Get()
   getStudentPlaylists(
     @Req() req: any,

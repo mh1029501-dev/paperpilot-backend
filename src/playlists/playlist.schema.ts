@@ -5,34 +5,56 @@ export type SubjectPlaylistDocument = SubjectPlaylist & Document;
 
 @Schema({ timestamps: true })
 export class SubjectPlaylist {
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   className: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   subjectName: string;
 
   @Prop({ type: Types.ObjectId, ref: 'Book', default: null })
   bookId?: Types.ObjectId | null;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   bookName: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({
+    type: String,
+    enum: ['complete_playlist', 'chapter_wise'],
+    default: 'complete_playlist',
+  })
+  linkType?: string;
+
+  @Prop({ type: String, default: '' })
+  chapterId?: string;
+
+  @Prop({ type: Number, default: null })
+  chapterNumber?: any;
+
+  @Prop({ type: String, default: '', trim: true })
+  chapterName?: string;
+
+  @Prop({ type: String, default: '', trim: true })
+  lectureTitle?: string;
+
+  @Prop({ type: String, required: true, trim: true })
   playlistTitle: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, default: '', trim: true })
+  youtubeUrl?: string;
+
+  @Prop({ type: String, required: true, trim: true })
   playlistUrl: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   playlistId: string;
 
-  @Prop({ required: true, unique: true })
+  @Prop({ type: String, required: true, unique: true })
   uniqueKey: string;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isActive: boolean;
 
-  @Prop({ default: false })
+  @Prop({ type: Boolean, default: false })
   isSystemMarker?: boolean;
 }
 
