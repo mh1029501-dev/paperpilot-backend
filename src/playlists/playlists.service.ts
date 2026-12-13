@@ -47,6 +47,24 @@ export class PlaylistsService {
     return clean;
   }
 
+  private parseFilterArgs(arg1?: any, arg2?: any, arg3?: any): any {
+    if (arg1 && typeof arg1 === 'object') {
+      return arg1;
+    }
+    // Supports (userId, className, subjectName)
+    if (arg3 !== undefined || (typeof arg1 === 'string' && Types.ObjectId.isValid(arg1))) {
+      return {
+        className: typeof arg2 === 'string' ? arg2 : undefined,
+        subjectName: typeof arg3 === 'string' ? arg3 : undefined,
+      };
+    }
+    // Supports (className, subjectName)
+    return {
+      className: typeof arg1 === 'string' ? arg1 : undefined,
+      subjectName: typeof arg2 === 'string' ? arg2 : undefined,
+    };
+  }
+
   private validateYouTubeUrl(
     rawUrl: string,
     linkType: 'complete_playlist' | 'chapter_wise',
@@ -86,7 +104,6 @@ export class PlaylistsService {
       return trimmed;
     }
 
-    // chapter_wise accepts both YouTube video URLs and YouTube playlist URLs
     const hasVideoId =
       Boolean(parsed.searchParams.get('v')) ||
       host === 'youtu.be' ||
@@ -183,8 +200,7 @@ export class PlaylistsService {
             pdfUrl: sub.bookPdfUrl || '',
           };
 
-          const resolvedBooks =
-            subBooks.length > 0 ? subBooks : [fallbackBook];
+          const resolvedBooks = subBooks.length > 0 ? subBooks : [fallbackBook];
 
           const subChapters = chapters
             .filter((ch: any) => ch.subjectId?.toString() === subId)
@@ -229,14 +245,8 @@ export class PlaylistsService {
     return { classes };
   }
 
-  async getAdminPlaylists(
-    filtersOrClass?: any,
-    subjectNameArg?: string,
-  ): Promise<any> {
-    const filters =
-      typeof filtersOrClass === 'string'
-        ? { className: filtersOrClass, subjectName: subjectNameArg }
-        : filtersOrClass || {};
+  async getAdminPlaylists(arg1?: any, arg2?: any, arg3?: any): Promise<any> {
+    const filters = this.parseFilterArgs(arg1, arg2, arg3);
 
     const query: any = { isSystemMarker: { $ne: true } };
 
@@ -276,7 +286,7 @@ export class PlaylistsService {
     };
   }
 
-  async createPlaylist(body: any): Promise<any> {
+  async createPlaylist(body: any, _userId?: any): Promise<any> {
     const className = this.normalizeClassName(body?.className || body?.class);
     const subjectName = String(body?.subjectName || body?.subject || '').trim();
     const bookName =
@@ -335,7 +345,6 @@ export class PlaylistsService {
         ? `${className} ${subjectName} Complete Playlist`
         : `${chapterName} — Video Lecture`);
 
-    // Duplicate protection
     if (linkType === 'complete_playlist') {
       const existing = await this.playlistModel.findOne({
         isSystemMarker: { $ne: true },
@@ -399,7 +408,7 @@ export class PlaylistsService {
     };
   }
 
-  async updatePlaylist(id: string, body: any): Promise<any> {
+  async updatePlaylist(id: string, body: any, _userId?: any): Promise<any> {
     if (!Types.ObjectId.isValid(id)) {
       throw new BadRequestException('Invalid recorded lecture ID.');
     }
@@ -431,7 +440,10 @@ export class PlaylistsService {
         : 'complete_playlist';
 
     const youtubeUrl = this.validateYouTubeUrl(
-      body?.youtubeUrl ?? body?.playlistUrl ?? existing.youtubeUrl ?? existing.playlistUrl,
+      body?.youtubeUrl ??
+        body?.playlistUrl ??
+        existing.youtubeUrl ??
+        existing.playlistUrl,
       linkType,
     );
 
@@ -469,7 +481,11 @@ export class PlaylistsService {
     }
 
     const rawTitle = String(
-      body?.lectureTitle ?? body?.title ?? existing.lectureTitle ?? existing.title ?? '',
+      body?.lectureTitle ??
+        body?.title ??
+        existing.lectureTitle ??
+        existing.title ??
+        '',
     ).trim();
     const lectureTitle =
       rawTitle ||
@@ -478,7 +494,9 @@ export class PlaylistsService {
         : `${chapterName} — Video Lecture`);
 
     existing.classId =
-      body?.classId !== undefined ? String(body.classId).trim() : existing.classId;
+      body?.classId !== undefined
+        ? String(body.classId).trim()
+        : existing.classId;
     existing.className = className;
     existing.subjectId =
       body?.subjectId !== undefined
@@ -528,14 +546,8 @@ export class PlaylistsService {
     return { ok: true, message: 'Deleted successfully.' };
   }
 
-  async getStudentPlaylists(
-    filtersOrClass?: any,
-    subjectNameArg?: string,
-  ): Promise<any> {
-    const filters =
-      typeof filtersOrClass === 'string'
-        ? { className: filtersOrClass, subjectName: subjectNameArg }
-        : filtersOrClass || {};
+  async getStudentPlaylists(arg1?: any, arg2?: any, arg3?: any): Promise<any> {
+    const filters = this.parseFilterArgs(arg1, arg2, arg3);
 
     const query: any = {
       isPublished: { $ne: false },
