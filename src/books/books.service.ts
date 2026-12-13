@@ -42,85 +42,12 @@ export class BooksService {
     private profileModel: Model<StudentProfileDocument>,
   ) {}
 
-  private sanitizeVideoLinks(raw: any): { title: string; url: string; duration?: string }[] {
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .map((item, idx) => {
-        if (typeof item === 'string') {
-          const url = item.trim();
-          return url ? { title: `Lecture Video ${idx + 1}`, url, duration: '' } : null;
-        }
-        const url = String(item?.url || '').trim();
-        if (!url) return null;
-        return {
-          title: String(item?.title || '').trim() || `Lecture Video ${idx + 1}`,
-          url,
-          duration: String(item?.duration || '').trim(),
-        };
-      })
-      .filter(Boolean) as { title: string; url: string; duration?: string }[];
-  }
-
-  private sanitizeResources(raw: any): { title: string; url: string; type?: string }[] {
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .map((item, idx) => {
-        if (typeof item === 'string') {
-          const url = item.trim();
-          return url ? { title: `Study Resource ${idx + 1}`, url, type: 'LINK' } : null;
-        }
-        const url = String(item?.url || '').trim();
-        if (!url) return null;
-        return {
-          title: String(item?.title || '').trim() || `Study Resource ${idx + 1}`,
-          url,
-          type: String(item?.type || 'NOTES').trim().toUpperCase(),
-        };
-      })
-      .filter(Boolean) as { title: string; url: string; type?: string }[];
-  }
-
-  private serializeBook(b: any, stats?: { total: number; analyzed: number; approved: number }) {
-    return {
-      id: b._id.toString(),
-      title: b.title,
-      bookType: b.bookType === 'OLD' ? 'OLD' : 'NEW',
-      author: b.author || '',
-      board: b.board || b.author || '',
-      semester: b.semester || '',
-      academicYear: b.academicYear || b.edition || '',
-      edition: b.edition || b.academicYear || '',
-      description: b.description || '',
-      coverImageUrl: b.coverImageUrl || '',
-      fullPlaylistUrl: b.fullPlaylistUrl || '',
-      fullPlaylistTitle: b.fullPlaylistTitle || '',
-      classId: b.classId?._id?.toString() || b.classId?.toString() || '',
-      className: b.classId?.name || '',
-      subjectId: b.subjectId?._id?.toString() || b.subjectId?.toString() || '',
-      subjectName: b.subjectId?.name || '',
-      pdfUrl: b.pdfUrl || '',
-      cloudinaryPublicId: b.cloudinaryPublicId || '',
-      originalFileName: b.originalFileName || '',
-      fileSizeBytes: b.fileSizeBytes || 0,
-      totalPages: b.totalPages || 0,
-      totalChapters: stats ? stats.total : b.totalChapters || 0,
-      analyzedChapters: stats ? stats.analyzed : 0,
-      approvedChapters: stats ? stats.approved : 0,
-      approvedChaptersCount: stats ? stats.approved : 0,
-      extractionStatus: b.extractionStatus || 'PENDING',
-      extractionError: b.extractionError || '',
-      isPublished: Boolean(b.isPublished),
-      createdAt: b.createdAt,
-      updatedAt: b.updatedAt,
-    };
-  }
-
   // Metadata for dropdowns (Classes 9th-12th, Subjects per Class, Chapters per Subject)
   async getMeta(): Promise<any> {
     const [classes, subjects, chapters] = await Promise.all([
       this.classModel.find({ isActive: true }).sort({ order: 1 }).lean(),
       this.subjectModel.find({ isActive: true }).sort({ name: 1 }).lean(),
-      this.chapterModel.find().sort({ order: 1, number: 1 }).lean(),
+      this.chapterModel.find().sort({ number: 1 }).lean(),
     ]);
 
     return {
@@ -141,7 +68,6 @@ export class BooksService {
               .map((ch: any) => ({
                 id: ch._id.toString(),
                 number: ch.number,
-                order: ch.order || ch.number,
                 title: ch.title,
                 bookId: ch.bookId ? ch.bookId.toString() : null,
                 analysisStatus: ch.analysisStatus || 'PENDING',
@@ -156,9 +82,6 @@ export class BooksService {
   async getAdminBooks(filters: {
     classId?: string;
     subjectId?: string;
-    bookType?: string;
-    semester?: string;
-    academicYear?: string;
   }): Promise<any> {
     const query: any = {};
     if (filters.classId && Types.ObjectId.isValid(filters.classId)) {
@@ -166,15 +89,6 @@ export class BooksService {
     }
     if (filters.subjectId && Types.ObjectId.isValid(filters.subjectId)) {
       query.subjectId = new Types.ObjectId(filters.subjectId);
-    }
-    if (filters.bookType && ['NEW', 'OLD'].includes(filters.bookType.toUpperCase())) {
-      query.bookType = filters.bookType.toUpperCase();
-    }
-    if (filters.semester?.trim()) {
-      query.semester = new RegExp(filters.semester.trim(), 'i');
-    }
-    if (filters.academicYear?.trim()) {
-      query.academicYear = new RegExp(filters.academicYear.trim(), 'i');
     }
 
     const books = await this.bookModel
@@ -216,7 +130,30 @@ export class BooksService {
           analyzed: 0,
           approved: 0,
         };
-        return this.serializeBook(b, stats);
+        return {
+          id,
+          title: b.title,
+          author: b.author || '',
+          edition: b.edition || '',
+          description: b.description || '',
+          classId: b.classId?._id?.toString() || b.classId?.toString() || '',
+          className: b.classId?.name || '',
+          subjectId:
+            b.subjectId?._id?.toString() || b.subjectId?.toString() || '',
+          subjectName: b.subjectId?.name || '',
+          pdfUrl: b.pdfUrl,
+          cloudinaryPublicId: b.cloudinaryPublicId || '',
+          originalFileName: b.originalFileName || '',
+          fileSizeBytes: b.fileSizeBytes || 0,
+          totalPages: b.totalPages || 0,
+          totalChapters: stats.total,
+          analyzedChapters: stats.analyzed,
+          approvedChapters: stats.approved,
+          extractionStatus: b.extractionStatus || 'PENDING',
+          extractionError: b.extractionError || '',
+          isPublished: Boolean(b.isPublished),
+          createdAt: b.createdAt,
+        };
       }),
     };
   }
@@ -224,6 +161,9 @@ export class BooksService {
   async createBook(userId: string, body: any): Promise<any> {
     if (!body?.title?.trim()) {
       throw new BadRequestException('Book title is required.');
+    }
+    if (!body?.pdfUrl?.trim()) {
+      throw new BadRequestException('Book PDF URL is required.');
     }
     if (
       !Types.ObjectId.isValid(body.classId) ||
@@ -238,43 +178,28 @@ export class BooksService {
       throw new NotFoundException('Selected class or subject not found.');
     }
 
-    const pdfUrl = String(body.pdfUrl || '').trim();
-    const board = String(body.board || body.author || '').trim();
-    const academicYear = String(body.academicYear || body.edition || '').trim();
-    const bookType =
-      String(body.bookType || 'NEW').toUpperCase() === 'OLD' ? 'OLD' : 'NEW';
-
     const created = await this.bookModel.create({
       title: body.title.trim(),
-      bookType,
-      author: String(body.author || board).trim(),
-      board,
-      semester: String(body.semester || '').trim(),
-      academicYear,
-      edition: String(body.edition || academicYear).trim(),
-      description: String(body.description || '').trim(),
-      coverImageUrl: String(body.coverImageUrl || '').trim(),
-      fullPlaylistUrl: String(body.fullPlaylistUrl || '').trim(),
-      fullPlaylistTitle: String(body.fullPlaylistTitle || '').trim(),
+      author: (body.author || '').trim(),
+      edition: (body.edition || '').trim(),
+      description: (body.description || '').trim(),
       classId: new Types.ObjectId(body.classId),
       subjectId: new Types.ObjectId(body.subjectId),
-      pdfUrl,
-      cloudinaryPublicId: String(body.cloudinaryPublicId || '').trim(),
-      originalFileName: String(body.originalFileName || '').trim(),
+      pdfUrl: body.pdfUrl.trim(),
+      cloudinaryPublicId: (body.cloudinaryPublicId || '').trim(),
+      originalFileName: (body.originalFileName || '').trim(),
       fileSizeBytes: Number(body.fileSizeBytes || 0),
       extractionStatus: 'PENDING',
-      isPublished:
-        body.isPublished !== undefined ? Boolean(body.isPublished) : true,
+      isPublished: body.isPublished !== undefined ? Boolean(body.isPublished) : true,
       uploadedBy: Types.ObjectId.isValid(userId)
         ? new Types.ObjectId(userId)
         : null,
     });
 
-    if (pdfUrl) {
-      await this.subjectModel.findByIdAndUpdate(body.subjectId, {
-        bookPdfUrl: pdfUrl,
-      });
-    }
+    // Keep Subject.bookPdfUrl synchronized for backward compatibility
+    await this.subjectModel.findByIdAndUpdate(body.subjectId, {
+      bookPdfUrl: body.pdfUrl.trim(),
+    });
 
     return { ok: true, book: created };
   }
@@ -286,31 +211,10 @@ export class BooksService {
 
     const update: any = {};
     if (body.title !== undefined) update.title = String(body.title).trim();
-    if (body.bookType !== undefined) {
-      update.bookType =
-        String(body.bookType).toUpperCase() === 'OLD' ? 'OLD' : 'NEW';
-    }
     if (body.author !== undefined) update.author = String(body.author).trim();
-    if (body.board !== undefined) {
-      update.board = String(body.board).trim();
-      if (body.author === undefined) update.author = update.board;
-    }
-    if (body.semester !== undefined)
-      update.semester = String(body.semester).trim();
-    if (body.academicYear !== undefined) {
-      update.academicYear = String(body.academicYear).trim();
-      if (body.edition === undefined) update.edition = update.academicYear;
-    }
-    if (body.edition !== undefined)
-      update.edition = String(body.edition).trim();
+    if (body.edition !== undefined) update.edition = String(body.edition).trim();
     if (body.description !== undefined)
       update.description = String(body.description).trim();
-    if (body.coverImageUrl !== undefined)
-      update.coverImageUrl = String(body.coverImageUrl).trim();
-    if (body.fullPlaylistUrl !== undefined)
-      update.fullPlaylistUrl = String(body.fullPlaylistUrl).trim();
-    if (body.fullPlaylistTitle !== undefined)
-      update.fullPlaylistTitle = String(body.fullPlaylistTitle).trim();
     if (body.pdfUrl !== undefined) update.pdfUrl = String(body.pdfUrl).trim();
     if (body.cloudinaryPublicId !== undefined)
       update.cloudinaryPublicId = String(body.cloudinaryPublicId).trim();
@@ -344,6 +248,7 @@ export class BooksService {
     const deleted = await this.bookModel.findByIdAndDelete(bookId);
     if (!deleted) throw new NotFoundException('Book not found.');
 
+    // Unlink chapters from the deleted book without breaking existing lectures
     await this.chapterModel.updateMany(
       { bookId: deleted._id },
       { $set: { bookId: null } },
@@ -362,6 +267,7 @@ export class BooksService {
       .replace(/\r/g, '\n');
 
     if (normalized.trim().length < 150) {
+      // Likely a scanned image-only PDF: link existing syllabus chapters if available
       if (existingSubjectChapters.length > 0) {
         return existingSubjectChapters.map((ch: any) => ({
           number: ch.number,
@@ -392,6 +298,7 @@ export class BooksService {
         const chNum = parseInt(match[1], 10);
         if (chNum >= 1 && chNum <= 35) {
           let title = (match[2] || '').trim();
+          // If heading is just "Unit 1" and title is on the very next non-empty line
           if (!title) {
             for (let j = i + 1; j <= Math.min(i + 3, lines.length - 1); j++) {
               const nextLine = lines[j].trim();
@@ -419,6 +326,7 @@ export class BooksService {
       offset += lines[i].length + 1;
     }
 
+    // Deduplicate TOC vs actual body chapters: keep the occurrence with the largest body text
     const bestByNumber = new Map<
       number,
       { number: number; title: string; start: number; end: number; len: number }
@@ -431,6 +339,7 @@ export class BooksService {
       const end = next ? next.charOffset : normalized.length;
       const len = end - start;
 
+      // Ignore tiny TOC lines (< 300 chars) if we can find a real body section
       const prev = bestByNumber.get(cur.number);
       if (!prev || len > prev.len) {
         bestByNumber.set(cur.number, {
@@ -456,6 +365,7 @@ export class BooksService {
       }));
     }
 
+    // Fallback 1: Map cleanly across existing syllabus chapters for this subject
     if (existingSubjectChapters.length > 0) {
       const chunkSize = Math.ceil(
         normalized.length / existingSubjectChapters.length,
@@ -471,6 +381,7 @@ export class BooksService {
       }));
     }
 
+    // Fallback 2: Split evenly into logical chapters (~8000 chars each)
     const count = Math.max(1, Math.min(15, Math.ceil(normalized.length / 8000)));
     const chunkSize = Math.ceil(normalized.length / count);
     const fallback: ExtractedChapter[] = [];
@@ -495,11 +406,6 @@ export class BooksService {
 
     const book = await this.bookModel.findById(bookId);
     if (!book) throw new NotFoundException('Book not found.');
-    if (!book.pdfUrl) {
-      throw new BadRequestException(
-        'This book has no PDF uploaded yet. Upload a PDF first or add chapters manually.',
-      );
-    }
 
     try {
       const pdfRes = await fetch(book.pdfUrl);
@@ -511,6 +417,7 @@ export class BooksService {
       const arrayBuf = await pdfRes.arrayBuffer();
       const buffer = Buffer.from(arrayBuf);
 
+      // Use lib/pdf-parse.js directly to avoid pdf-parse v1.1.1 test-file bug in serverless
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const pdfParse = require('pdf-parse/lib/pdf-parse.js');
       const parsed = await pdfParse(buffer);
@@ -520,7 +427,7 @@ export class BooksService {
 
       const existingSubjectChapters = await this.chapterModel
         .find({ subjectId: book.subjectId })
-        .sort({ order: 1, number: 1 })
+        .sort({ number: 1 })
         .lean();
 
       const extracted = this.splitPdfTextIntoChapters(
@@ -545,7 +452,7 @@ export class BooksService {
       const savedChapters: any[] = [];
       for (const item of extracted) {
         const existing = await this.chapterModel.findOne({
-          bookId: book._id,
+          subjectId: book.subjectId,
           number: item.number,
         });
 
@@ -560,13 +467,11 @@ export class BooksService {
           if (item.pageRange) {
             existing.pageRange = item.pageRange;
           }
-          if (!existing.order) existing.order = item.number;
           await existing.save();
           savedChapters.push(existing);
         } else {
           const created = await this.chapterModel.create({
             number: item.number,
-            order: item.number,
             title: item.title,
             subjectId: book.subjectId,
             bookId: book._id,
@@ -599,7 +504,6 @@ export class BooksService {
         chapters: savedChapters.map((c: any) => ({
           id: c._id.toString(),
           number: c.number,
-          order: c.order || c.number,
           title: c.title,
           rawTextLength: (c.rawText || '').length,
           analysisStatus: c.analysisStatus || 'PENDING',
@@ -614,7 +518,7 @@ export class BooksService {
     }
   }
 
-  // ===== ADMIN BOOK CHAPTERS CRUD, REORDER & AI ANALYSIS =====
+  // ===== ADMIN BOOK CHAPTERS & AI ANALYSIS =====
   async getAdminBookChapters(bookId: string): Promise<any> {
     if (!Types.ObjectId.isValid(bookId)) {
       throw new BadRequestException('Invalid book ID.');
@@ -627,17 +531,12 @@ export class BooksService {
       .lean();
     if (!book) throw new NotFoundException('Book not found.');
 
-    let chapters = await this.chapterModel
-      .find({ bookId: book._id })
-      .sort({ order: 1, number: 1, createdAt: 1 })
+    const chapters = await this.chapterModel
+      .find({
+        $or: [{ bookId: book._id }, { subjectId: book.subjectId }],
+      })
+      .sort({ number: 1 })
       .lean();
-
-    if (chapters.length === 0) {
-      chapters = await this.chapterModel
-        .find({ subjectId: book.subjectId, bookId: null })
-        .sort({ order: 1, number: 1, createdAt: 1 })
-        .lean();
-    }
 
     const chapterIds = chapters.map((c: any) => c._id);
     const lectures = await this.lectureModel
@@ -652,18 +551,23 @@ export class BooksService {
     }
 
     return {
-      book: this.serializeBook(book),
+      book: {
+        id: book._id.toString(),
+        title: book.title,
+        classId: book.classId?._id?.toString() || '',
+        className: book.classId?.name || '',
+        subjectId: book.subjectId?._id?.toString() || '',
+        subjectName: book.subjectId?.name || '',
+        pdfUrl: book.pdfUrl,
+        totalPages: book.totalPages || 0,
+        extractionStatus: book.extractionStatus || 'PENDING',
+        extractionError: book.extractionError || '',
+      },
       chapters: chapters.map((ch: any) => ({
         id: ch._id.toString(),
         number: ch.number,
-        order: ch.order || ch.number,
         title: ch.title,
-        description: ch.description || '',
         overview: ch.overview || '',
-        pdfUrl: ch.pdfUrl || '',
-        notesUrl: ch.notesUrl || '',
-        videoLinks: Array.isArray(ch.videoLinks) ? ch.videoLinks : [],
-        resources: Array.isArray(ch.resources) ? ch.resources : [],
         rawText: ch.rawText || '',
         rawTextLength: (ch.rawText || '').length,
         pageRange: ch.pageRange || '',
@@ -673,9 +577,7 @@ export class BooksService {
         isAnalysisPublished: Boolean(ch.isAnalysisPublished),
         analyzedAt: ch.analyzedAt || null,
         approvedAt: ch.approvedAt || null,
-        lecturesCount:
-          (lectureCountMap.get(ch._id.toString()) || 0) +
-          (Array.isArray(ch.videoLinks) ? ch.videoLinks.length : 0),
+        lecturesCount: lectureCountMap.get(ch._id.toString()) || 0,
       })),
     };
   }
@@ -692,35 +594,17 @@ export class BooksService {
     }
 
     const existingCount = await this.chapterModel.countDocuments({
-      bookId: book._id,
+      subjectId: book.subjectId,
     });
     const chNum = Number(body.number || existingCount + 1);
-    const chOrder = Number(body.order || existingCount + 1);
-
-    const videoLinks = this.sanitizeVideoLinks(body.videoLinks);
-    if (body.youtubeUrl?.trim() && videoLinks.length === 0) {
-      videoLinks.push({
-        title: `${body.title.trim()} — Video Lecture`,
-        url: String(body.youtubeUrl).trim(),
-        duration: '',
-      });
-    }
-    const resources = this.sanitizeResources(body.resources);
 
     const created = await this.chapterModel.create({
       number: chNum,
-      order: chOrder,
       title: body.title.trim(),
-      description: String(body.description || '').trim(),
-      overview: String(body.overview || body.description || '').trim(),
-      pdfUrl: String(body.pdfUrl || '').trim(),
-      notesUrl: String(body.notesUrl || '').trim(),
-      videoLinks,
-      resources,
       subjectId: book.subjectId,
       bookId: book._id,
-      rawText: String(body.rawText || '').trim(),
-      pageRange: String(body.pageRange || '').trim(),
+      rawText: (body.rawText || '').trim(),
+      pageRange: (body.pageRange || '').trim(),
       topics: [body.title.trim()],
       analysisStatus: 'PENDING',
       isAnalysisPublished: false,
@@ -732,107 +616,6 @@ export class BooksService {
     await book.save();
 
     return { ok: true, chapter: created };
-  }
-
-  async updateChapter(
-    bookId: string,
-    chapterId: string,
-    body: any,
-  ): Promise<any> {
-    if (!Types.ObjectId.isValid(bookId) || !Types.ObjectId.isValid(chapterId)) {
-      throw new BadRequestException('Invalid bookId or chapterId.');
-    }
-
-    const chapter = await this.chapterModel.findById(chapterId);
-    if (!chapter) throw new NotFoundException('Chapter not found.');
-
-    chapter.bookId = new Types.ObjectId(bookId);
-    if (body.number !== undefined && body.number !== '') {
-      chapter.number = Number(body.number);
-    }
-    if (body.order !== undefined && body.order !== '') {
-      chapter.order = Number(body.order);
-    }
-    if (body.title !== undefined) {
-      const t = String(body.title).trim();
-      if (!t) throw new BadRequestException('Chapter title cannot be empty.');
-      chapter.title = t;
-    }
-    if (body.description !== undefined) {
-      chapter.description = String(body.description).trim();
-    }
-    if (body.overview !== undefined) {
-      chapter.overview = String(body.overview).trim();
-    }
-    if (body.pdfUrl !== undefined) {
-      chapter.pdfUrl = String(body.pdfUrl).trim();
-    }
-    if (body.notesUrl !== undefined) {
-      chapter.notesUrl = String(body.notesUrl).trim();
-    }
-    if (body.videoLinks !== undefined) {
-      chapter.videoLinks = this.sanitizeVideoLinks(body.videoLinks);
-    }
-    if (body.resources !== undefined) {
-      chapter.resources = this.sanitizeResources(body.resources);
-    }
-    if (body.rawText !== undefined) {
-      chapter.rawText = String(body.rawText);
-    }
-    if (body.pageRange !== undefined) {
-      chapter.pageRange = String(body.pageRange).trim();
-    }
-
-    await chapter.save();
-    return { ok: true, chapter };
-  }
-
-  async deleteChapter(bookId: string, chapterId: string): Promise<any> {
-    if (!Types.ObjectId.isValid(bookId) || !Types.ObjectId.isValid(chapterId)) {
-      throw new BadRequestException('Invalid bookId or chapterId.');
-    }
-
-    const deleted = await this.chapterModel.findByIdAndDelete(chapterId);
-    if (!deleted) throw new NotFoundException('Chapter not found.');
-
-    const total = await this.chapterModel.countDocuments({
-      bookId: new Types.ObjectId(bookId),
-    });
-    await this.bookModel.findByIdAndUpdate(bookId, { totalChapters: total });
-
-    return { ok: true, message: 'Chapter deleted successfully.' };
-  }
-
-  async reorderChapters(
-    bookId: string,
-    orderedChapterIds: string[],
-  ): Promise<any> {
-    if (!Types.ObjectId.isValid(bookId)) {
-      throw new BadRequestException('Invalid book ID.');
-    }
-    if (!Array.isArray(orderedChapterIds) || orderedChapterIds.length === 0) {
-      throw new BadRequestException('orderedChapterIds array is required.');
-    }
-
-    const ops = orderedChapterIds
-      .filter((id) => Types.ObjectId.isValid(id))
-      .map((id, idx) => ({
-        updateOne: {
-          filter: { _id: new Types.ObjectId(id) },
-          update: {
-            $set: {
-              order: idx + 1,
-              bookId: new Types.ObjectId(bookId),
-            },
-          },
-        },
-      }));
-
-    if (ops.length > 0) {
-      await this.chapterModel.bulkWrite(ops);
-    }
-
-    return { ok: true, message: 'Chapter order updated!' };
   }
 
   async analyzeChapter(
@@ -854,6 +637,7 @@ export class BooksService {
     const chapter = await this.chapterModel.findById(chapterId);
     if (!chapter) throw new NotFoundException('Chapter not found.');
 
+    // Return cached AI analysis from MongoDB to avoid repeated AI calls
     if (chapter.aiAnalysis && !force) {
       return {
         ok: true,
@@ -865,7 +649,7 @@ export class BooksService {
 
     const chapterText =
       (chapter.rawText || '').trim() ||
-      `Textbook: ${book.title} (${book.classId?.name || ''} ${book.subjectId?.name || ''})\nChapter ${chapter.number}: ${chapter.title}\nDescription: ${chapter.description || chapter.overview || ''}\nTopics: ${(chapter.topics || []).join(', ')}`;
+      `Textbook: ${book.title} (${book.classId?.name || ''} ${book.subjectId?.name || ''})\nChapter ${chapter.number}: ${chapter.title}\nOverview: ${chapter.overview || ''}\nTopics: ${(chapter.topics || []).join(', ')}`;
 
     const aiResult = await this.gemini.analyzeBookChapter({
       className: book.classId?.name || 'Class 9',
@@ -966,32 +750,7 @@ export class BooksService {
       this.profileModel.findOne({ userId }).lean(),
     ]);
 
-    const bookIds = books.map((b: any) => b._id);
-    const chapters = await this.chapterModel
-      .find({ bookId: { $in: bookIds } })
-      .select('bookId analysisStatus isAnalysisPublished')
-      .lean();
-
-    const statsMap = new Map<
-      string,
-      { total: number; analyzed: number; approved: number }
-    >();
-    for (const ch of chapters as any[]) {
-      const key = ch.bookId?.toString();
-      if (!key) continue;
-      const cur = statsMap.get(key) || { total: 0, analyzed: 0, approved: 0 };
-      cur.total += 1;
-      if (ch.analysisStatus === 'DRAFT' || ch.analysisStatus === 'APPROVED') {
-        cur.analyzed += 1;
-      }
-      if (ch.analysisStatus === 'APPROVED' && ch.isAnalysisPublished) {
-        cur.approved += 1;
-      }
-      statsMap.set(key, cur);
-    }
-
     return {
-      activeClassName: profile?.className || 'Class 9',
       defaultClassName: profile?.className || 'Class 9',
       classes: classes.map((c: any) => ({
         id: c._id.toString(),
@@ -1005,14 +764,21 @@ export class BooksService {
             description: s.description || '',
           })),
       })),
-      books: books.map((b: any) => {
-        const stats = statsMap.get(b._id.toString()) || {
-          total: b.totalChapters || 0,
-          analyzed: 0,
-          approved: 0,
-        };
-        return this.serializeBook(b, stats);
-      }),
+      books: books.map((b: any) => ({
+        id: b._id.toString(),
+        title: b.title,
+        author: b.author || '',
+        edition: b.edition || '',
+        description: b.description || '',
+        classId: b.classId?._id?.toString() || '',
+        className: b.classId?.name || '',
+        subjectId: b.subjectId?._id?.toString() || '',
+        subjectName: b.subjectId?.name || '',
+        pdfUrl: b.pdfUrl,
+        totalPages: b.totalPages || 0,
+        totalChapters: b.totalChapters || 0,
+        extractionStatus: b.extractionStatus || 'PENDING',
+      })),
     };
   }
 
@@ -1028,17 +794,12 @@ export class BooksService {
       .lean();
     if (!book) throw new NotFoundException('Book not found.');
 
-    let chapters = await this.chapterModel
-      .find({ bookId: book._id })
-      .sort({ order: 1, number: 1, createdAt: 1 })
+    const chapters = await this.chapterModel
+      .find({
+        $or: [{ bookId: book._id }, { subjectId: book.subjectId }],
+      })
+      .sort({ number: 1 })
       .lean();
-
-    if (chapters.length === 0) {
-      chapters = await this.chapterModel
-        .find({ subjectId: book.subjectId, bookId: null })
-        .sort({ order: 1, number: 1, createdAt: 1 })
-        .lean();
-    }
 
     const chapterIds = chapters.map((c: any) => c._id);
     const lectures = await this.lectureModel
@@ -1064,33 +825,33 @@ export class BooksService {
     }
 
     return {
-      book: this.serializeBook(book),
+      book: {
+        id: book._id.toString(),
+        title: book.title,
+        author: book.author || '',
+        edition: book.edition || '',
+        description: book.description || '',
+        classId: book.classId?._id?.toString() || '',
+        className: book.classId?.name || '',
+        subjectId: book.subjectId?._id?.toString() || '',
+        subjectName: book.subjectId?.name || '',
+        pdfUrl: book.pdfUrl,
+        totalPages: book.totalPages || 0,
+      },
       chapters: chapters.map((ch: any) => {
         const chLectures = lecturesByChapter.get(ch._id.toString()) || [];
-        const videoLinks = Array.isArray(ch.videoLinks) ? ch.videoLinks : [];
-        const resources = Array.isArray(ch.resources) ? ch.resources : [];
         return {
           id: ch._id.toString(),
           number: ch.number,
-          order: ch.order || ch.number,
           title: ch.title,
-          description: ch.description || '',
           overview: ch.overview || '',
-          pdfUrl: ch.pdfUrl || '',
-          notesUrl: ch.notesUrl || '',
-          videoLinks,
-          resources,
-          pageRange: ch.pageRange || '',
           importantTopics: ch.importantTopics || [],
           hasApprovedAnalysis: Boolean(
             ch.isAnalysisPublished && ch.aiAnalysis,
           ),
-          isAnalysisPublished: Boolean(ch.isAnalysisPublished),
-          analysisStatus: ch.analysisStatus || 'PENDING',
-          lectures: chLectures,
-          lecturesCount: chLectures.length + videoLinks.length,
-          lecturesWithVideoCount:
-            chLectures.filter((l) => l.hasVideoLink).length + videoLinks.length,
+          lecturesCount: chLectures.length,
+          lecturesWithVideoCount: chLectures.filter((l) => l.hasVideoLink)
+            .length,
         };
       }),
     };
@@ -1124,18 +885,18 @@ export class BooksService {
     const ch: any = chapter;
 
     return {
-      book: this.serializeBook(b),
+      book: {
+        id: b._id.toString(),
+        title: b.title,
+        className: b.classId?.name || '',
+        subjectName: b.subjectId?.name || '',
+        pdfUrl: b.pdfUrl,
+      },
       chapter: {
         id: ch._id.toString(),
         number: ch.number,
-        order: ch.order || ch.number,
         title: ch.title,
-        description: ch.description || '',
         overview: ch.overview || '',
-        pdfUrl: ch.pdfUrl || '',
-        notesUrl: ch.notesUrl || '',
-        videoLinks: Array.isArray(ch.videoLinks) ? ch.videoLinks : [],
-        resources: Array.isArray(ch.resources) ? ch.resources : [],
         importantTopics: ch.importantTopics || [],
         hasApprovedAnalysis: Boolean(ch.isAnalysisPublished && ch.aiAnalysis),
         aiAnalysis: ch.isAnalysisPublished ? ch.aiAnalysis : null,

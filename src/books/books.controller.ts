@@ -32,17 +32,8 @@ export class BooksController {
   getAdminBooks(
     @Query('classId') classId?: string,
     @Query('subjectId') subjectId?: string,
-    @Query('bookType') bookType?: string,
-    @Query('semester') semester?: string,
-    @Query('academicYear') academicYear?: string,
   ): Promise<any> {
-    return this.booksService.getAdminBooks({
-      classId,
-      subjectId,
-      bookType,
-      semester,
-      academicYear,
-    });
+    return this.booksService.getAdminBooks({ classId, subjectId });
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -85,40 +76,6 @@ export class BooksController {
   @Post('admin/:id/chapters')
   addManualChapter(@Param('id') id: string, @Body() body: any): Promise<any> {
     return this.booksService.addManualChapter(id, body);
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Patch('admin/:bookId/chapters/reorder')
-  reorderChapters(
-    @Param('bookId') bookId: string,
-    @Body() body: { orderedChapterIds?: string[] },
-  ): Promise<any> {
-    return this.booksService.reorderChapters(
-      bookId,
-      body?.orderedChapterIds || [],
-    );
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Put('admin/:bookId/chapters/:chapterId')
-  updateChapter(
-    @Param('bookId') bookId: string,
-    @Param('chapterId') chapterId: string,
-    @Body() body: any,
-  ): Promise<any> {
-    return this.booksService.updateChapter(bookId, chapterId, body);
-  }
-
-  @UseGuards(JwtAuthGuard, RolesGuard)
-  @Roles('ADMIN')
-  @Delete('admin/:bookId/chapters/:chapterId')
-  deleteChapter(
-    @Param('bookId') bookId: string,
-    @Param('chapterId') chapterId: string,
-  ): Promise<any> {
-    return this.booksService.deleteChapter(bookId, chapterId);
   }
 
   @UseGuards(JwtAuthGuard, RolesGuard)

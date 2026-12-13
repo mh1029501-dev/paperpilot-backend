@@ -7,579 +7,434 @@ import {
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
-  YoutubePlaylist,
-  YoutubePlaylistDocument,
+  SubjectPlaylist,
+  SubjectPlaylistDocument,
 } from './playlist.schema';
 import {
   Book,
   BookDocument,
-  Chapter,
-  ChapterDocument,
-  ClassLevel,
-  ClassLevelDocument,
-  Subject,
-  SubjectDocument,
+  StudentProfile,
+  StudentProfileDocument,
 } from '../schemas/schemas';
 
-const ALLOWED_CLASSES = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
+export const ALLOWED_CLASSES = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
+
+export const ALLOWED_SUBJECTS = [
+  'Physics',
+  'Biology',
+  'Chemistry',
+  'Mathematics',
+  'Computer Science',
+  'English',
+  'Urdu',
+  'Pakistan Studies',
+  'Islamiat',
+];
+
+const INITIAL_TEST_PLAYLIST_URL =
+  'https://youtube.com/playlist?list=PLZy2vTiqUbUjJXQWA4PlZ1ORIPiowpJiI&si=e4jnnYUTCLkn48cH';
 
 @Injectable()
 export class PlaylistsService {
   constructor(
-    @InjectModel(YoutubePlaylist.name)
-    private playlistModel: Model<YoutubePlaylistDocument>,
-    @InjectModel(ClassLevel.name)
-    private classModel: Model<ClassLevelDocument>,
-    @InjectModel(Subject.name)
-    private subjectModel: Model<SubjectDocument>,
+    @InjectModel(SubjectPlaylist.name)
+    private playlistModel: Model<SubjectPlaylistDocument>,
     @InjectModel(Book.name)
     private bookModel: Model<BookDocument>,
-    @InjectModel(Chapter.name)
-    private chapterModel: Model<ChapterDocument>,
+    @InjectModel(StudentProfile.name)
+    private profileModel: Model<StudentProfileDocument>,
   ) {}
 
-  private normalizeClassName(name: string): string {
-    const clean = String(name || '').trim();
-    const match = clean.match(/(\d+)/);
-    if (match && ['9', '10', '11', '12'].includes(match[1])) {
-      return `Class ${match[1]}`;
-    }
-    return clean;
-  }
-
-  private parseFilterArgs(arg1?: any, arg2?: any, arg3?: any): any {
-    if (arg1 && typeof arg1 === 'object') {
-      return arg1;
-    }
-    // Supports (userId, className, subjectName)
-    if (arg3 !== undefined || (typeof arg1 === 'string' && Types.ObjectId.isValid(arg1))) {
-      return {
-        className: typeof arg2 === 'string' ? arg2 : undefined,
-        subjectName: typeof arg3 === 'string' ? arg3 : undefined,
-      };
-    }
-    // Supports (className, subjectName)
-    return {
-      className: typeof arg1 === 'string' ? arg1 : undefined,
-      subjectName: typeof arg2 === 'string' ? arg2 : undefined,
-    };
-  }
-
-  private validateYouTubeUrl(
-    rawUrl: string,
-    linkType: 'complete_playlist' | 'chapter_wise',
-  ): string {
+  private validateYoutubePlaylistUrl(rawUrl: string): {
+    playlistUrl: string;
+    playlistId: string;
+  } {
     const trimmed = String(rawUrl || '').trim();
     if (!trimmed) {
-      throw new BadRequestException('YouTube URL is required.');
+      throw new BadRequestException('YouTube playlist URL is required.');
     }
 
     let parsed: URL;
     try {
       parsed = new URL(trimmed);
     } catch {
-      throw new BadRequestException('Please enter a valid YouTube URL.');
+      throw new BadRequestException(
+        'Please enter a valid YouTube playlist URL (e.g. https://youtube.com/playlist?list=...).',
+      );
     }
 
-    const host = parsed.hostname.replace(/^www\./, '').toLowerCase();
-    const isYouTubeHost =
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new BadRequestException('URL must start with https:// or http://');
+    }
+
+    const host = parsed.hostname.toLowerCase().replace(/^(www\.|m\.)/, '');
+    const isYoutubeHost =
       host === 'youtube.com' ||
-      host === 'm.youtube.com' ||
       host === 'youtu.be' ||
       host === 'music.youtube.com';
 
-    if (!isYouTubeHost) {
+    if (!isYoutubeHost) {
       throw new BadRequestException(
-        'Only valid YouTube links (youtube.com or youtu.be) are allowed.',
+        'Only valid YouTube playlist URLs (youtube.com / youtu.be) are allowed.',
       );
     }
 
-    if (linkType === 'complete_playlist') {
-      const listId = parsed.searchParams.get('list');
-      if (!listId) {
-        throw new BadRequestException(
-          'Complete Subject Playlist must be a valid YouTube playlist URL containing list=...',
-        );
-      }
-      return trimmed;
-    }
-
-    const hasVideoId =
-      Boolean(parsed.searchParams.get('v')) ||
-      host === 'youtu.be' ||
-      parsed.pathname.startsWith('/shorts/') ||
-      parsed.pathname.startsWith('/live/') ||
-      parsed.pathname.startsWith('/embed/');
-    const hasListId = Boolean(parsed.searchParams.get('list'));
-
-    if (!hasVideoId && !hasListId) {
+    const listId = (parsed.searchParams.get('list') || '').trim();
+    if (!listId || !/^[a-zA-Z0-9_-]{10,}$/.test(listId)) {
       throw new BadRequestException(
-        'Please provide a valid YouTube video URL or YouTube playlist URL.',
+        'Invalid YouTube playlist URL. Make sure the link contains a valid "list=" playlist ID.',
       );
     }
-
-    return trimmed;
-  }
-
-  private serializeItem(doc: any): any {
-    const linkType =
-      doc.linkType === 'chapter_wise' ? 'chapter_wise' : 'complete_playlist';
-    const youtubeUrl = doc.youtubeUrl || doc.playlistUrl || '';
-    const lectureTitle =
-      doc.lectureTitle ||
-      doc.title ||
-      (linkType === 'complete_playlist'
-        ? `${doc.className} ${doc.subjectName} Complete Playlist`
-        : `${doc.chapterName || 'Chapter'} Lecture`);
 
     return {
-      id: doc._id.toString(),
-      classId: doc.classId || '',
-      className: this.normalizeClassName(doc.className),
-      subjectId: doc.subjectId || '',
-      subjectName: doc.subjectName || '',
-      bookId: doc.bookId || '',
-      bookName: doc.bookName || `${doc.className} ${doc.subjectName} Textbook`,
-      chapterId: doc.chapterId || null,
-      chapterNumber:
-        typeof doc.chapterNumber === 'number' ? doc.chapterNumber : null,
-      chapterName: doc.chapterName || null,
-      linkType,
-      lectureTitle,
-      title: lectureTitle,
-      youtubeUrl,
-      playlistUrl: youtubeUrl,
-      isPublished: doc.isPublished !== false,
-      createdAt: doc.createdAt || null,
-      updatedAt: doc.updatedAt || null,
+      playlistUrl: trimmed,
+      playlistId: listId,
     };
   }
 
-  private async buildAcademicTree(): Promise<any[]> {
-    const [classes, subjects, books, chapters] = await Promise.all([
-      this.classModel.find({ isActive: true }).sort({ order: 1 }).lean(),
-      this.subjectModel.find({ isActive: true }).sort({ name: 1 }).lean(),
-      this.bookModel.find().sort({ createdAt: -1 }).lean(),
-      this.chapterModel.find().sort({ order: 1, number: 1 }).lean(),
-    ]);
+  private buildUniqueKey(
+    className: string,
+    subjectName: string,
+    bookName: string,
+  ): string {
+    return [className, subjectName, bookName]
+      .map((s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' '))
+      .join('::');
+  }
 
-    const filteredClasses = classes
-      .filter((c: any) =>
-        ALLOWED_CLASSES.includes(this.normalizeClassName(c.name)),
-      )
-      .sort(
-        (a: any, b: any) =>
-          ALLOWED_CLASSES.indexOf(this.normalizeClassName(a.name)) -
-          ALLOWED_CLASSES.indexOf(this.normalizeClassName(b.name)),
+  private serializePlaylist(doc: any) {
+    return {
+      id: String(doc._id),
+      class: doc.className,
+      className: doc.className,
+      subject: doc.subjectName,
+      subjectName: doc.subjectName,
+      bookId: doc.bookId ? String(doc.bookId) : null,
+      bookName: doc.bookName,
+      playlistTitle: doc.playlistTitle,
+      playlistUrl: doc.playlistUrl,
+      playlistId: doc.playlistId,
+      isActive: doc.isActive !== false,
+      createdAt: doc.createdAt,
+      updatedAt: doc.updatedAt,
+    };
+  }
+
+  private async ensureInitialSeed(): Promise<void> {
+    const marker = await this.playlistModel
+      .findOne({ uniqueKey: '__INITIAL_SEED_DONE__' })
+      .lean();
+    if (marker) return;
+
+    try {
+      await this.playlistModel.create({
+        className: '__SYSTEM__',
+        subjectName: '__SYSTEM__',
+        bookName: '__SYSTEM__',
+        playlistTitle: '__SYSTEM__',
+        playlistUrl: INITIAL_TEST_PLAYLIST_URL,
+        playlistId: 'SYSTEM',
+        uniqueKey: '__INITIAL_SEED_DONE__',
+        isActive: false,
+        isSystemMarker: true,
+      });
+
+      const { playlistUrl, playlistId } = this.validateYoutubePlaylistUrl(
+        INITIAL_TEST_PLAYLIST_URL,
+      );
+      const uniqueKey = this.buildUniqueKey(
+        'Class 9',
+        'Physics',
+        'Class 9 Physics Textbook',
       );
 
-    return filteredClasses.map((cls: any) => {
-      const clsId = cls._id.toString();
-      const clsName = this.normalizeClassName(cls.name);
+      const exists = await this.playlistModel.findOne({ uniqueKey }).lean();
+      if (!exists) {
+        const matchedBook: any = await this.bookModel
+          .findOne({
+            className: /^Class 9$/i,
+            subjectName: /^Physics$/i,
+          })
+          .lean();
 
-      const clsSubjects = subjects
-        .filter((s: any) => s.classId?.toString() === clsId)
-        .map((sub: any) => {
-          const subId = sub._id.toString();
-
-          const subBooks = books
-            .filter(
-              (b: any) =>
-                b.classId?.toString() === clsId &&
-                b.subjectId?.toString() === subId,
-            )
-            .map((b: any) => ({
-              id: b._id.toString(),
-              title: b.title,
-              pdfUrl: b.pdfUrl || '',
-            }));
-
-          const fallbackBook = {
-            id: '',
-            title: `${clsName} ${sub.name} Textbook`,
-            pdfUrl: sub.bookPdfUrl || '',
-          };
-
-          const resolvedBooks = subBooks.length > 0 ? subBooks : [fallbackBook];
-
-          const subChapters = chapters
-            .filter((ch: any) => ch.subjectId?.toString() === subId)
-            .sort((a: any, b: any) => {
-              const ordA =
-                typeof a.order === 'number' && a.order > 0
-                  ? a.order
-                  : a.number || 0;
-              const ordB =
-                typeof b.order === 'number' && b.order > 0
-                  ? b.order
-                  : b.number || 0;
-              if (ordA !== ordB) return ordA - ordB;
-              return (a.number || 0) - (b.number || 0);
-            })
-            .map((ch: any) => ({
-              id: ch._id.toString(),
-              number: ch.number,
-              title: ch.title,
-              bookId: ch.bookId ? ch.bookId.toString() : '',
-            }));
-
-          return {
-            id: subId,
-            name: sub.name,
-            books: resolvedBooks,
-            chapters: subChapters,
-          };
+        await this.playlistModel.create({
+          className: 'Class 9',
+          subjectName: 'Physics',
+          bookId: matchedBook?._id || null,
+          bookName: matchedBook?.title || 'Class 9 Physics Textbook',
+          playlistTitle: 'Complete Class 9 Physics Video Lectures',
+          playlistUrl,
+          playlistId,
+          uniqueKey,
+          isActive: true,
+          isSystemMarker: false,
         });
-
-      return {
-        id: clsId,
-        name: clsName,
-        subtitle: cls.subtitle || '',
-        subjects: clsSubjects,
-      };
-    });
-  }
-
-  async getMeta(): Promise<any> {
-    const classes = await this.buildAcademicTree();
-    return { classes };
-  }
-
-  async getAdminPlaylists(arg1?: any, arg2?: any, arg3?: any): Promise<any> {
-    const filters = this.parseFilterArgs(arg1, arg2, arg3);
-
-    const query: any = { isSystemMarker: { $ne: true } };
-
-    if (filters.className) {
-      query.className = this.normalizeClassName(filters.className);
-    }
-    if (filters.subjectName) {
-      query.subjectName = String(filters.subjectName).trim();
-    }
-    if (filters.bookName) {
-      query.bookName = String(filters.bookName).trim();
-    }
-    if (
-      filters.linkType === 'complete_playlist' ||
-      filters.linkType === 'chapter_wise'
-    ) {
-      if (filters.linkType === 'complete_playlist') {
-        query.$or = [
-          { linkType: 'complete_playlist' },
-          { linkType: { $exists: false } },
-        ];
-      } else {
-        query.linkType = 'chapter_wise';
       }
+    } catch {
+      // Ignore race condition on concurrent cold starts
+    }
+  }
+
+  async getStudentPlaylists(
+    userId: string,
+    className?: string,
+    subjectName?: string,
+  ): Promise<any> {
+    await this.ensureInitialSeed();
+
+    const profile: any = userId
+      ? await this.profileModel.findOne({ userId: new Types.ObjectId(userId) }).lean()
+      : null;
+
+    const filter: any = {
+      isSystemMarker: { $ne: true },
+      isActive: { $ne: false },
+    };
+    if (className && className !== 'ALL') {
+      filter.className = new RegExp(`^${className.trim()}$`, 'i');
+    }
+    if (subjectName && subjectName !== 'ALL') {
+      filter.subjectName = new RegExp(`^${subjectName.trim()}$`, 'i');
     }
 
     const docs = await this.playlistModel
-      .find(query)
-      .sort({ linkType: 1, chapterNumber: 1, createdAt: -1 })
+      .find(filter)
+      .sort({ className: 1, subjectName: 1, createdAt: -1 })
       .lean();
 
-    const items = docs.map((d: any) => this.serializeItem(d));
+    const books = await this.bookModel
+      .find({ isPublished: { $ne: false } })
+      .select('_id title className subjectName pdfUrl board edition')
+      .lean();
+
+    const bookPdfMap = new Map<string, any>();
+    books.forEach((b: any) => {
+      bookPdfMap.set(String(b._id), b);
+      const key = `${String(b.className || '').toLowerCase()}::${String(b.subjectName || '').toLowerCase()}`;
+      if (!bookPdfMap.has(key)) bookPdfMap.set(key, b);
+    });
+
+    const playlists = docs.map((d: any) => {
+      const base = this.serializePlaylist(d);
+      const matchedBook =
+        (base.bookId && bookPdfMap.get(base.bookId)) ||
+        bookPdfMap.get(
+          `${base.className.toLowerCase()}::${base.subjectName.toLowerCase()}`,
+        );
+      return {
+        ...base,
+        bookPdfUrl: matchedBook?.pdfUrl || null,
+      };
+    });
+
+    const subjectSet = new Set<string>(ALLOWED_SUBJECTS);
+    playlists.forEach((p) => subjectSet.add(p.subjectName));
 
     return {
-      playlists: items,
-      items,
+      activeClassName: profile?.className || 'Class 9',
+      classes: ALLOWED_CLASSES,
+      subjects: Array.from(subjectSet),
+      playlists,
     };
   }
 
-  async createPlaylist(body: any, _userId?: any): Promise<any> {
-    const className = this.normalizeClassName(body?.className || body?.class);
-    const subjectName = String(body?.subjectName || body?.subject || '').trim();
-    const bookName =
-      String(body?.bookName || '').trim() ||
-      `${className} ${subjectName} Textbook`;
-    const linkType: 'complete_playlist' | 'chapter_wise' =
-      body?.linkType === 'chapter_wise' ? 'chapter_wise' : 'complete_playlist';
+  async getAdminPlaylists(): Promise<any> {
+    await this.ensureInitialSeed();
 
-    if (!ALLOWED_CLASSES.includes(className)) {
-      throw new BadRequestException(
-        'Please select a valid class (Class 9, Class 10, Class 11, or Class 12).',
-      );
+    const docs = await this.playlistModel
+      .find({ isSystemMarker: { $ne: true } })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const books = await this.bookModel
+      .find({})
+      .select('_id title className subjectName board edition')
+      .sort({ className: 1, subjectName: 1, title: 1 })
+      .lean();
+
+    return {
+      classes: ALLOWED_CLASSES,
+      subjects: ALLOWED_SUBJECTS,
+      books: books.map((b: any) => ({
+        id: String(b._id),
+        title: b.title,
+        className: b.className,
+        subjectName: b.subjectName,
+        board: b.board || '',
+        edition: b.edition || '',
+      })),
+      playlists: docs.map((d) => this.serializePlaylist(d)),
+    };
+  }
+
+  async createPlaylist(body: any): Promise<any> {
+    await this.ensureInitialSeed();
+
+    const className = String(body?.className || body?.class || '').trim();
+    const subjectName = String(body?.subjectName || body?.subject || '').trim();
+    let bookName = String(body?.bookName || '').trim();
+    const bookIdRaw = body?.bookId ? String(body.bookId).trim() : '';
+
+    if (!className) {
+      throw new BadRequestException('Please select a Class.');
     }
     if (!subjectName) {
-      throw new BadRequestException('Subject is required.');
+      throw new BadRequestException('Please select a Subject.');
     }
 
-    const youtubeUrl = this.validateYouTubeUrl(
-      body?.youtubeUrl || body?.playlistUrl,
-      linkType,
+    let bookObjectId: Types.ObjectId | null = null;
+    if (bookIdRaw && Types.ObjectId.isValid(bookIdRaw)) {
+      const bookDoc: any = await this.bookModel.findById(bookIdRaw).lean();
+      if (bookDoc) {
+        bookObjectId = bookDoc._id;
+        if (!bookName) bookName = bookDoc.title;
+      }
+    }
+
+    if (!bookName) {
+      bookName = `${className} ${subjectName} Textbook`;
+    }
+
+    const { playlistUrl, playlistId } = this.validateYoutubePlaylistUrl(
+      body?.playlistUrl,
     );
 
-    let chapterId: string | null = null;
-    let chapterNumber: number | null = null;
-    let chapterName: string | null = null;
+    const playlistTitle =
+      String(body?.playlistTitle || '').trim() ||
+      `Complete ${className} ${subjectName} Playlist`;
 
-    if (linkType === 'chapter_wise') {
-      chapterId = body?.chapterId ? String(body.chapterId).trim() : null;
-      chapterNumber =
-        body?.chapterNumber !== undefined &&
-        body?.chapterNumber !== null &&
-        body?.chapterNumber !== ''
-          ? Number(body.chapterNumber)
-          : null;
-      chapterName = String(body?.chapterName || '').trim() || null;
+    const uniqueKey = this.buildUniqueKey(className, subjectName, bookName);
+    const duplicate = await this.playlistModel
+      .findOne({ uniqueKey, isSystemMarker: { $ne: true } })
+      .lean();
 
-      if (chapterId && Types.ObjectId.isValid(chapterId)) {
-        const chDoc: any = await this.chapterModel.findById(chapterId).lean();
-        if (chDoc) {
-          chapterNumber = chDoc.number;
-          chapterName = chDoc.title;
-        }
-      }
-
-      if (!chapterName) {
-        throw new BadRequestException(
-          'Please select a chapter for a Chapter-Wise Lecture.',
-        );
-      }
-    }
-
-    const rawTitle = String(body?.lectureTitle || body?.title || '').trim();
-    const lectureTitle =
-      rawTitle ||
-      (linkType === 'complete_playlist'
-        ? `${className} ${subjectName} Complete Playlist`
-        : `${chapterName} — Video Lecture`);
-
-    if (linkType === 'complete_playlist') {
-      const existing = await this.playlistModel.findOne({
-        isSystemMarker: { $ne: true },
-        className,
-        subjectName,
-        bookName,
-        $or: [
-          { linkType: 'complete_playlist' },
-          { linkType: { $exists: false } },
-        ],
-      });
-      if (existing) {
-        throw new ConflictException(
-          `A Complete Subject Playlist already exists for ${className} ${subjectName} (${bookName}). Please edit it instead.`,
-        );
-      }
-    } else {
-      const existingSameUrl = await this.playlistModel.findOne({
-        isSystemMarker: { $ne: true },
-        className,
-        subjectName,
-        linkType: 'chapter_wise',
-        chapterName,
-        $or: [{ youtubeUrl }, { playlistUrl: youtubeUrl }],
-      });
-      if (existingSameUrl) {
-        throw new ConflictException(
-          'This exact YouTube link is already added to this chapter.',
-        );
-      }
+    if (duplicate) {
+      throw new ConflictException(
+        `A playlist already exists for ${className} • ${subjectName} • ${bookName}. Please edit the existing playlist instead.`,
+      );
     }
 
     const created = await this.playlistModel.create({
-      classId: String(body?.classId || '').trim(),
       className,
-      subjectId: String(body?.subjectId || '').trim(),
       subjectName,
-      bookId: String(body?.bookId || '').trim(),
+      bookId: bookObjectId,
       bookName,
-      chapterId,
-      chapterNumber,
-      chapterName,
-      linkType,
-      lectureTitle,
-      title: lectureTitle,
-      youtubeUrl,
-      playlistUrl: youtubeUrl,
-      isPublished: body?.isPublished !== false,
+      playlistTitle,
+      playlistUrl,
+      playlistId,
+      uniqueKey,
+      isActive: body?.isActive !== false,
       isSystemMarker: false,
     });
 
-    const serialized = this.serializeItem(created.toObject());
     return {
-      ok: true,
-      message:
-        linkType === 'complete_playlist'
-          ? 'Complete Subject Playlist saved successfully!'
-          : 'Chapter-Wise Lecture link saved successfully!',
-      playlist: serialized,
-      item: serialized,
+      message: 'YouTube playlist saved successfully!',
+      playlist: this.serializePlaylist(created),
     };
   }
 
-  async updatePlaylist(id: string, body: any, _userId?: any): Promise<any> {
+  async updatePlaylist(id: string, body: any): Promise<any> {
     if (!Types.ObjectId.isValid(id)) {
-      throw new BadRequestException('Invalid recorded lecture ID.');
+      throw new BadRequestException('Invalid playlist ID.');
     }
 
-    const existing = await this.playlistModel.findById(id);
-    if (!existing || existing.isSystemMarker) {
-      throw new NotFoundException('Recorded lecture entry not found.');
+    const existing = await this.playlistModel.findOne({
+      _id: new Types.ObjectId(id),
+      isSystemMarker: { $ne: true },
+    });
+
+    if (!existing) {
+      throw new NotFoundException('Playlist not found.');
     }
 
-    const className = body?.className
-      ? this.normalizeClassName(body.className)
-      : existing.className;
-    const subjectName =
-      body?.subjectName !== undefined
-        ? String(body.subjectName).trim()
-        : existing.subjectName;
-    const bookName =
-      body?.bookName !== undefined
-        ? String(body.bookName).trim() || `${className} ${subjectName} Textbook`
-        : existing.bookName;
+    const className = String(
+      body?.className || body?.class || existing.className,
+    ).trim();
+    const subjectName = String(
+      body?.subjectName || body?.subject || existing.subjectName,
+    ).trim();
+    let bookName = String(body?.bookName || existing.bookName).trim();
 
-    const linkType: 'complete_playlist' | 'chapter_wise' =
-      body?.linkType === 'chapter_wise'
-        ? 'chapter_wise'
-        : body?.linkType === 'complete_playlist'
-        ? 'complete_playlist'
-        : existing.linkType === 'chapter_wise'
-        ? 'chapter_wise'
-        : 'complete_playlist';
+    let bookObjectId: Types.ObjectId | null = existing.bookId || null;
+    if (body?.bookId !== undefined) {
+      if (body.bookId && Types.ObjectId.isValid(String(body.bookId))) {
+        const bookDoc: any = await this.bookModel
+          .findById(String(body.bookId))
+          .lean();
+        if (bookDoc) {
+          bookObjectId = bookDoc._id;
+          if (!body?.bookName) bookName = bookDoc.title;
+        }
+      } else {
+        bookObjectId = null;
+      }
+    }
 
-    const youtubeUrl = this.validateYouTubeUrl(
-      body?.youtubeUrl ??
-        body?.playlistUrl ??
-        existing.youtubeUrl ??
-        existing.playlistUrl,
-      linkType,
+    if (!bookName) {
+      bookName = `${className} ${subjectName} Textbook`;
+    }
+
+    const { playlistUrl, playlistId } = this.validateYoutubePlaylistUrl(
+      body?.playlistUrl ?? existing.playlistUrl,
     );
 
-    let chapterId: string | null = null;
-    let chapterNumber: number | null = null;
-    let chapterName: string | null = null;
+    const playlistTitle =
+      String(body?.playlistTitle ?? existing.playlistTitle).trim() ||
+      `Complete ${className} ${subjectName} Playlist`;
 
-    if (linkType === 'chapter_wise') {
-      chapterId =
-        body?.chapterId !== undefined
-          ? String(body.chapterId || '').trim() || null
-          : existing.chapterId || null;
-      chapterNumber =
-        body?.chapterNumber !== undefined && body?.chapterNumber !== ''
-          ? Number(body.chapterNumber)
-          : existing.chapterNumber;
-      chapterName =
-        body?.chapterName !== undefined
-          ? String(body.chapterName || '').trim() || null
-          : existing.chapterName || null;
+    const uniqueKey = this.buildUniqueKey(className, subjectName, bookName);
+    const conflict = await this.playlistModel
+      .findOne({
+        uniqueKey,
+        _id: { $ne: existing._id },
+        isSystemMarker: { $ne: true },
+      })
+      .lean();
 
-      if (chapterId && Types.ObjectId.isValid(chapterId)) {
-        const chDoc: any = await this.chapterModel.findById(chapterId).lean();
-        if (chDoc) {
-          chapterNumber = chDoc.number;
-          chapterName = chDoc.title;
-        }
-      }
-
-      if (!chapterName) {
-        throw new BadRequestException(
-          'Please select a chapter for a Chapter-Wise Lecture.',
-        );
-      }
+    if (conflict) {
+      throw new ConflictException(
+        `Another playlist already exists for ${className} • ${subjectName} • ${bookName}.`,
+      );
     }
 
-    const rawTitle = String(
-      body?.lectureTitle ??
-        body?.title ??
-        existing.lectureTitle ??
-        existing.title ??
-        '',
-    ).trim();
-    const lectureTitle =
-      rawTitle ||
-      (linkType === 'complete_playlist'
-        ? `${className} ${subjectName} Complete Playlist`
-        : `${chapterName} — Video Lecture`);
-
-    existing.classId =
-      body?.classId !== undefined
-        ? String(body.classId).trim()
-        : existing.classId;
     existing.className = className;
-    existing.subjectId =
-      body?.subjectId !== undefined
-        ? String(body.subjectId).trim()
-        : existing.subjectId;
     existing.subjectName = subjectName;
-    existing.bookId =
-      body?.bookId !== undefined ? String(body.bookId).trim() : existing.bookId;
+    existing.bookId = bookObjectId;
     existing.bookName = bookName;
-    existing.chapterId = chapterId;
-    existing.chapterNumber = chapterNumber;
-    existing.chapterName = chapterName;
-    existing.linkType = linkType;
-    existing.lectureTitle = lectureTitle;
-    existing.title = lectureTitle;
-    existing.youtubeUrl = youtubeUrl;
-    existing.playlistUrl = youtubeUrl;
-    if (body?.isPublished !== undefined) {
-      existing.isPublished = Boolean(body.isPublished);
+    existing.playlistTitle = playlistTitle;
+    existing.playlistUrl = playlistUrl;
+    existing.playlistId = playlistId;
+    existing.uniqueKey = uniqueKey;
+    if (body?.isActive !== undefined) {
+      existing.isActive = Boolean(body.isActive);
     }
 
     await existing.save();
-    const serialized = this.serializeItem(existing.toObject());
 
     return {
-      ok: true,
-      message: 'Recorded lecture updated successfully!',
-      playlist: serialized,
-      item: serialized,
+      message: 'YouTube playlist updated successfully!',
+      playlist: this.serializePlaylist(existing),
     };
   }
 
   async deletePlaylist(id: string): Promise<any> {
     if (!Types.ObjectId.isValid(id)) {
-      throw new BadRequestException('Invalid recorded lecture ID.');
+      throw new BadRequestException('Invalid playlist ID.');
     }
 
     const deleted = await this.playlistModel.findOneAndDelete({
-      _id: id,
+      _id: new Types.ObjectId(id),
       isSystemMarker: { $ne: true },
     });
 
     if (!deleted) {
-      throw new NotFoundException('Recorded lecture entry not found.');
+      throw new NotFoundException('Playlist not found.');
     }
-
-    return { ok: true, message: 'Deleted successfully.' };
-  }
-
-  async getStudentPlaylists(arg1?: any, arg2?: any, arg3?: any): Promise<any> {
-    const filters = this.parseFilterArgs(arg1, arg2, arg3);
-
-    const query: any = {
-      isPublished: { $ne: false },
-      isSystemMarker: { $ne: true },
-    };
-
-    if (filters.className) {
-      query.className = this.normalizeClassName(filters.className);
-    }
-    if (filters.subjectName) {
-      query.subjectName = String(filters.subjectName).trim();
-    }
-
-    const [classesTree, docs] = await Promise.all([
-      this.buildAcademicTree(),
-      this.playlistModel
-        .find(query)
-        .sort({ chapterNumber: 1, createdAt: 1 })
-        .lean(),
-    ]);
-
-    const items = docs.map((d: any) => this.serializeItem(d));
-    const completePlaylists = items.filter(
-      (x) => x.linkType === 'complete_playlist',
-    );
-    const chapterLectures = items.filter((x) => x.linkType === 'chapter_wise');
 
     return {
-      classes: classesTree,
-      completePlaylists,
-      chapterLectures,
-      playlists: items,
+      ok: true,
+      message: 'Playlist deleted successfully.',
+      id,
     };
   }
 }
