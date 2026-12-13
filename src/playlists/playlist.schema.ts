@@ -1,42 +1,60 @@
 import { Prop, Schema, SchemaFactory } from '@nestjs/mongoose';
-import { Document, Types } from 'mongoose';
-
-export type SubjectPlaylistDocument = SubjectPlaylist & Document;
+import { HydratedDocument } from 'mongoose';
 
 @Schema({ timestamps: true })
-export class SubjectPlaylist {
+export class YoutubePlaylist {
+  @Prop({ default: '' })
+  classId: string;
+
   @Prop({ required: true, trim: true })
   className: string;
+
+  @Prop({ default: '' })
+  subjectId: string;
 
   @Prop({ required: true, trim: true })
   subjectName: string;
 
-  @Prop({ type: Types.ObjectId, ref: 'Book', default: null })
-  bookId?: Types.ObjectId | null;
+  @Prop({ default: '' })
+  bookId: string;
 
   @Prop({ required: true, trim: true })
   bookName: string;
 
-  @Prop({ required: true, trim: true })
-  playlistTitle: string;
+  @Prop({ default: null })
+  chapterId: string | null;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ default: null })
+  chapterNumber: number | null;
+
+  @Prop({ default: null, trim: true })
+  chapterName: string | null;
+
+  @Prop({
+    enum: ['complete_playlist', 'chapter_wise'],
+    default: 'complete_playlist',
+  })
+  linkType: 'complete_playlist' | 'chapter_wise';
+
+  @Prop({ default: '', trim: true })
+  lectureTitle: string;
+
+  @Prop({ default: '', trim: true })
+  title: string;
+
+  @Prop({ default: '', trim: true })
+  youtubeUrl: string;
+
+  @Prop({ default: '', trim: true })
   playlistUrl: string;
 
-  @Prop({ required: true, trim: true })
-  playlistId: string;
-
-  @Prop({ required: true, unique: true })
-  uniqueKey: string;
-
   @Prop({ default: true })
-  isActive: boolean;
+  isPublished: boolean;
 
   @Prop({ default: false })
-  isSystemMarker?: boolean;
+  isSystemMarker: boolean;
 }
 
-export const SubjectPlaylistSchema =
-  SchemaFactory.createForClass(SubjectPlaylist);
-
-SubjectPlaylistSchema.index({ className: 1, subjectName: 1 });
+export type YoutubePlaylistDocument = HydratedDocument<YoutubePlaylist>;
+export const YoutubePlaylistSchema =
+  SchemaFactory.createForClass(YoutubePlaylist);
