@@ -462,6 +462,21 @@ export class QuizAttempt {
 
   @Prop({ type: Types.ObjectId, ref: 'GeneratedPaper', default: null })
   paperId: Types.ObjectId | null;
+
+  @Prop({ type: Number, default: null })
+  chapterNumber: any;
+
+  @Prop({ type: Boolean, default: false })
+  isAdaptive: boolean;
+
+  @Prop({ type: String, default: 'STANDARD' })
+  adaptiveMode: string;
+
+  @Prop({ type: [Object], default: [] })
+  skillBreakdown: Record<string, any>[];
+
+  @Prop({ type: Object, default: null })
+  comparisonMeta: any;
 }
 export type QuizAttemptDocument = HydratedDocument<QuizAttempt>;
 export const QuizAttemptSchema = SchemaFactory.createForClass(QuizAttempt);

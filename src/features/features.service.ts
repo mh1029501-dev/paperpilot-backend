@@ -40,6 +40,7 @@ import {
   normalizeCategory,
   normalizeDifficulty,
 } from '../ai/syllabus-paper.service';
+import { AdaptiveService } from '../adaptive/adaptive.service';
 
 @Injectable()
 export class FeaturesService {
@@ -47,6 +48,7 @@ export class FeaturesService {
     private config: ConfigService,
     private gemini: GeminiService,
     private syllabusPaper: SyllabusPaperService,
+    private adaptiveService: AdaptiveService,
     @InjectModel(ClassLevel.name) private classModel: Model<ClassLevelDocument>,
     @InjectModel(Subject.name) private subjectModel: Model<SubjectDocument>,
     @InjectModel(Chapter.name) private chapterModel: Model<ChapterDocument>,
@@ -192,7 +194,7 @@ Explain clearly in simple English with bullet points, formulas, examples, and bo
     return { ok: true };
   }
 
-  // 2. AI QUIZ GENERATOR (Strictly Grounded in MongoDB Syllabus)
+  // 2. AI QUIZ GENERATOR (Strictly Grounded in MongoDB Syllabus + Skill Categories)
   async generateQuiz(body: {
     className: string;
     board: string;
@@ -224,7 +226,10 @@ Explain clearly in simple English with bullet points, formulas, examples, and bo
             ch.title,
           ]),
         );
-        return `- Ch ${ch.number}: "${ch.title}" | Topics: [${topics.join(', ')}]`;
+        const excerpt = ch.rawText
+          ? ` | Textbook Excerpt: ${ch.rawText.slice(0, 1200)}`
+          : '';
+        return `- Ch ${ch.number}: "${ch.title}" | Topics: [${topics.join(', ')}]${excerpt}`;
       })
       .join('\n');
 
@@ -252,6 +257,7 @@ Return STRICT JSON:
       "correctIndex": 0,
       "chapter": "Exact Chapter Title from ALLOWED SYLLABUS",
       "topic": "Specific Topic Name from that Chapter",
+      "skillCategory": "One of: Definitions | Basic Concepts | Formulas | Numerical Problems | Conceptual Application",
       "difficulty": "${difficulty}",
       "pastPaperRef": "Board Trend (e.g. FBISE Pattern)",
       "explanation": "Clear 1-2 line explanation of the correct answer"
@@ -290,13 +296,20 @@ Return STRICT JSON:
         body.chapter ||
         'General';
 
+      const qText = String(q.question || '').trim();
+      const skillCategory = this.adaptiveService.normalizeSkillCategory(
+        q.skillCategory,
+        qText,
+      );
+
       return {
         id: q.id || `q${idx + 1}`,
-        question: String(q.question || '').trim(),
+        question: qText,
         options,
         correctIndex,
         chapter: matchedCh,
         topic: String(q.topic || body.topic || matchedCh).trim(),
+        skillCategory,
         difficulty: normalizeDifficulty(q.difficulty || difficulty),
         pastPaperRef: q.pastPaperRef || `${body.board || 'FBISE'} Pattern`,
         explanation: String(q.explanation || '').trim(),
@@ -339,6 +352,10 @@ Return STRICT JSON:
           ? body.chapter
           : 'General');
       const topicName = (q.topic || body.topic || chapterName || subjectName).trim();
+      const skillCategory = this.adaptiveService.normalizeSkillCategory(
+        q.skillCategory,
+        q.question,
+      );
 
       const cStat = chapterStats.get(chapterName) || { correct: 0, total: 0 };
       cStat.total += 1;
@@ -360,6 +377,7 @@ Return STRICT JSON:
         ...q,
         chapter: chapterName,
         topic: topicName,
+        skillCategory,
         userSelectedIndex: selected,
         isCorrect,
       };
@@ -424,11 +442,13 @@ Return STRICT JSON:
       topicBreakdown,
       strongTopics,
       weakTopics,
-      sourceType: body.sourceType || 'AI_QUIZ',
+      sourceType: body.sourceType || (body.isAdaptive ? 'ADAPTIVE_QUIZ' : 'AI_QUIZ'),
       paperId:
         body.paperId && Types.ObjectId.isValid(body.paperId)
           ? new Types.ObjectId(body.paperId)
           : null,
+      isAdaptive: Boolean(body.isAdaptive),
+      adaptiveMode: body.adaptiveMode || (body.isAdaptive ? 'ADAPTIVE' : 'STANDARD'),
     });
 
     // Cumulative analytics persistence per topic in WeaknessReport
@@ -476,17 +496,28 @@ Return STRICT JSON:
                 : 'Strong Topic',
           recommendation:
             accuracy < 50
-              ? `High-priority weak area (${accuracy}% accuracy across ${questionsAttempted} questions). Re-watch the ${stat.chapter} recorded lecture, review core definitions with AI Assistant, and generate a Beginner-level personalized drill.`
+              ? `High-priority weak area (${accuracy}% accuracy across ${questionsAttempted} questions). Re-watch the ${stat.chapter} recorded lecture, review core definitions with AI Assistant, and take an Adaptive Quiz.`
               : accuracy < 80
-                ? `Developing area (${accuracy}% accuracy). Solve mixed application questions on ${stat.topic} to cross the 80% mastery threshold.`
+                ? `Developing area (${accuracy}% accuracy). Solve targeted Adaptive Quiz questions on ${stat.topic} to cross the 80% mastery threshold.`
                 : `Strong mastery (${accuracy}% accuracy). Maintain retention with occasional Advanced board-pattern mock papers.`,
         },
         { new: true, upsert: true },
       );
     }
 
+    // Automatically update Adaptive StudentChapterProfile, Mastery, Comparison & Study Roadmap
+    let adaptive: any = null;
+    try {
+      adaptive = await this.adaptiveService.recordAttemptAndUpdateProfile(
+        userId,
+        attempt,
+      );
+    } catch {
+      adaptive = null;
+    }
+
     return {
-      attempt,
+      attempt: adaptive?.updatedAttempt || attempt,
       analytics: {
         percentage,
         learningLevel,
@@ -494,7 +525,9 @@ Return STRICT JSON:
         weakTopics,
         chapterBreakdown,
         topicBreakdown,
+        skillBreakdown: adaptive?.skillBreakdown || [],
       },
+      adaptive,
     };
   }
 
@@ -767,7 +800,6 @@ Return STRICT JSON:
           a.accuracy - b.accuracy,
       );
 
-    // Build Targeted Preparation Plan & Matched Recorded Lectures / Drills
     const studentClass = profile?.className || 'Class 9';
     const targetedPreparationPlan = weakTopics.slice(0, 6).map((wt, idx) => {
       const matchedLecture =
@@ -896,7 +928,7 @@ Provide a concise, structured 3-step recovery plan tailored to their learning le
         },
         {
           id: 'Intermediate',
-          range: '50% – 79%',
+          range: '50% - 79%',
           description:
             'Mixed conceptual reasoning, application questions, and board-level numericals.',
         },
