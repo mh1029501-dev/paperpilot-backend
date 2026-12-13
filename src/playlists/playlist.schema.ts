@@ -3,55 +3,56 @@ import { HydratedDocument } from 'mongoose';
 
 @Schema({ timestamps: true })
 export class YoutubePlaylist {
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   classId: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   className: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   subjectId: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   subjectName: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   bookId: string;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   bookName: string;
 
-  @Prop({ default: null })
-  chapterId: string | null;
+  @Prop({ type: String, default: null })
+  chapterId: any;
 
-  @Prop({ default: null })
-  chapterNumber: number | null;
+  @Prop({ type: Number, default: null })
+  chapterNumber: any;
 
-  @Prop({ default: null, trim: true })
-  chapterName: string | null;
+  @Prop({ type: String, default: null, trim: true })
+  chapterName: any;
 
   @Prop({
+    type: String,
     enum: ['complete_playlist', 'chapter_wise'],
     default: 'complete_playlist',
   })
-  linkType: 'complete_playlist' | 'chapter_wise';
+  linkType: any;
 
-  @Prop({ default: '', trim: true })
+  @Prop({ type: String, default: '', trim: true })
   lectureTitle: string;
 
-  @Prop({ default: '', trim: true })
+  @Prop({ type: String, default: '', trim: true })
   title: string;
 
-  @Prop({ default: '', trim: true })
+  @Prop({ type: String, default: '', trim: true })
   youtubeUrl: string;
 
-  @Prop({ default: '', trim: true })
+  @Prop({ type: String, default: '', trim: true })
   playlistUrl: string;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isPublished: boolean;
 
-  @Prop({ default: false })
+  @Prop({ type: Boolean, default: false })
   isSystemMarker: boolean;
 }
 
