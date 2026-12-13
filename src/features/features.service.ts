@@ -8,6 +8,8 @@ import {
   ClassLevelDocument,
   Subject,
   SubjectDocument,
+  Book,
+  BookDocument,
   Chapter,
   ChapterDocument,
   RecordedLecture,
@@ -51,6 +53,7 @@ export class FeaturesService {
     private adaptiveService: AdaptiveService,
     @InjectModel(ClassLevel.name) private classModel: Model<ClassLevelDocument>,
     @InjectModel(Subject.name) private subjectModel: Model<SubjectDocument>,
+    @InjectModel(Book.name) private bookModel: Model<BookDocument>,
     @InjectModel(Chapter.name) private chapterModel: Model<ChapterDocument>,
     @InjectModel(RecordedLecture.name)
     private lectureModel: Model<RecordedLectureDocument>,
@@ -78,7 +81,47 @@ export class FeaturesService {
     });
   }
 
-  // 1. AI STUDY ASSISTANT (Live Gemini AI + Persistent Chat History)
+  private detectClassFromText(text: string, fallback: string): string {
+    const lower = String(text || '').toLowerCase();
+    if (/\b(class\s*12|12th|2nd\s*year|second\s*year|hssc\s*2|hssc\s*ii)\b/.test(lower)) {
+      return 'Class 12';
+    }
+    if (/\b(class\s*11|11th|1st\s*year|first\s*year|hssc\s*1|hssc\s*i)\b/.test(lower)) {
+      return 'Class 11';
+    }
+    if (/\b(class\s*10|10th|matric\s*2|ssc\s*2|ssc\s*ii)\b/.test(lower)) {
+      return 'Class 10';
+    }
+    if (/\b(class\s*9|9th|matric\s*1|ssc\s*1|ssc\s*i)\b/.test(lower)) {
+      return 'Class 9';
+    }
+    const m = String(fallback || '').match(/(9|10|11|12)/);
+    return m ? `Class ${m[1]}` : fallback || 'Class 9';
+  }
+
+  private detectSubjectFromText(
+    text: string,
+    availableSubjects: any[],
+    fallback: string,
+  ): string {
+    const lower = String(text || '').toLowerCase();
+    for (const s of availableSubjects) {
+      const name = String(s.name || '').trim();
+      const sLower = name.toLowerCase();
+      if (lower.includes(sLower)) return name;
+      if (sLower === 'mathematics' && /\b(math|maths)\b/.test(lower)) return name;
+      if (sLower === 'computer science' && /\b(computer|cs)\b/.test(lower)) return name;
+      if (sLower === 'pakistan studies' && /\b(pak\s*studies|pak\s*study|pst)\b/.test(lower)) {
+        return name;
+      }
+      if (sLower === 'physics' && /\bphy\b/.test(lower)) return name;
+      if (sLower === 'chemistry' && /\bchem\b/.test(lower)) return name;
+      if (sLower === 'biology' && /\bbio\b/.test(lower)) return name;
+    }
+    return fallback || availableSubjects[0]?.name || 'Physics';
+  }
+
+  // 1. AI STUDY ASSISTANT (Live Gemini AI + Exact MongoDB Class 9-12 Curriculum & Book Grounding)
   async getChatSessions(userId: string) {
     const msgs = await this.chatModel
       .find({ userId })
@@ -127,17 +170,87 @@ export class FeaturesService {
     const query = (body.message || '').trim();
     if (!query) throw new BadRequestException('Message cannot be empty.');
 
+    await this.syllabusPaper.ensureCurriculumSeeded();
+
     const sessionId = body.sessionId || `session-${Date.now()}`;
+    const resolvedClassName = this.detectClassFromText(
+      query,
+      body.className || 'Class 9',
+    );
+
+    const allClasses = await this.classModel.find({ isActive: true }).lean();
+    const classDoc =
+      allClasses.find(
+        (c: any) => c.name.toLowerCase() === resolvedClassName.toLowerCase(),
+      ) || allClasses[0];
+
+    const classSubjects = classDoc
+      ? await this.subjectModel
+          .find({ classId: classDoc._id, isActive: true })
+          .sort({ name: 1 })
+          .lean()
+      : [];
+
+    const resolvedSubjectName = this.detectSubjectFromText(
+      query,
+      classSubjects,
+      body.subject || 'Physics',
+    );
+
+    const subjectDoc =
+      classSubjects.find(
+        (s: any) => s.name.toLowerCase() === resolvedSubjectName.toLowerCase(),
+      ) || classSubjects[0];
+
+    const [subjectChapters, subjectBook] = subjectDoc
+      ? await Promise.all([
+          this.chapterModel
+            .find({ subjectId: subjectDoc._id })
+            .sort({ number: 1 })
+            .lean(),
+          this.bookModel
+            .findOne({ subjectId: subjectDoc._id })
+            .sort({ createdAt: -1 })
+            .lean(),
+        ])
+      : [[], null];
+
+    // Match selected chapter OR a chapter number/title mentioned directly inside the student's question
+    const requestedChapterRaw = String(body.chapter || '').trim();
+    const chNumInQuery = query.match(/\b(?:chapter|ch|unit)\s*[-:.#]?\s*(\d{1,2})\b/i);
+    let activeChapterDoc: any = null;
+
+    if (chNumInQuery) {
+      activeChapterDoc =
+        subjectChapters.find((c: any) => c.number === Number(chNumInQuery[1])) ||
+        null;
+    }
+    if (!activeChapterDoc && requestedChapterRaw && requestedChapterRaw !== 'All Chapters') {
+      activeChapterDoc =
+        subjectChapters.find(
+          (c: any) =>
+            c.title.toLowerCase() === requestedChapterRaw.toLowerCase() ||
+            requestedChapterRaw.toLowerCase().includes(c.title.toLowerCase()) ||
+            c.title.toLowerCase().includes(requestedChapterRaw.toLowerCase()),
+        ) || null;
+    }
+
+    const chapterForStorage =
+      activeChapterDoc?.title ||
+      (requestedChapterRaw && requestedChapterRaw !== 'All Chapters'
+        ? requestedChapterRaw
+        : 'All Chapters');
+
     const sessionTitle =
-      body.sessionTitle || `${body.className} ${body.subject}`;
+      body.sessionTitle || `${resolvedClassName} ${resolvedSubjectName}`;
 
     await this.chatModel.create({
       userId,
       sessionId,
       sessionTitle,
-      className: body.className || 'Class 9',
-      subject: body.subject || 'Physics',
-      chapter: body.chapter || '',
+      className: resolvedClassName,
+      subject: resolvedSubjectName,
+      chapter: chapterForStorage,
       topic: body.topic || '',
       role: 'user',
       content: query,
@@ -146,20 +259,84 @@ export class FeaturesService {
     const history = await this.chatModel
       .find({ userId, sessionId })
       .sort({ createdAt: -1 })
-      .limit(6)
+      .limit(8)
       .lean();
 
     const historyText = history
       .reverse()
-      .map((h) => `${h.role === 'user' ? 'Student' : 'Tutor'}: ${h.content}`)
+      .map((h) => `${h.role === 'user' ? 'Student' : 'Assistant'}: ${h.content}`)
       .join('\n');
 
-    const systemInstruction = `You are PaperPilot AI Study Assistant for Pakistani Class 9th-12th Board Students.
-Context: ${body.className}, Subject: ${body.subject}, Chapter: ${body.chapter || 'General'}, Topic: ${body.topic || 'General'}.
-Explain clearly in simple English with bullet points, formulas, examples, and board exam marking tips.`;
+    // Build VERIFIED MongoDB Class 9-12 Curriculum & Book Context
+    const exactChaptersList =
+      subjectChapters.length > 0
+        ? subjectChapters
+            .map((c: any) => `Chapter ${c.number}: ${c.title}`)
+            .join('\n')
+        : 'No chapters found in database for this subject.';
+
+    const subjectsListText =
+      classSubjects.length > 0
+        ? classSubjects.map((s: any) => s.name).join(', ')
+        : resolvedSubjectName;
+
+    let selectedChapterContent = '';
+    if (activeChapterDoc) {
+      const chTopics = Array.from(
+        new Set([
+          ...(activeChapterDoc.importantTopics || []),
+          ...(activeChapterDoc.topics || []),
+        ]),
+      );
+      selectedChapterContent += `Selected Chapter: Chapter ${activeChapterDoc.number}: ${activeChapterDoc.title}\n`;
+      if (activeChapterDoc.overview) {
+        selectedChapterContent += `Chapter Overview: ${activeChapterDoc.overview}\n`;
+      }
+      if (chTopics.length > 0) {
+        selectedChapterContent += `Chapter Topics: ${chTopics.join(', ')}\n`;
+      }
+      if (activeChapterDoc.aiAnalysis?.definitions?.length > 0) {
+        const defs = activeChapterDoc.aiAnalysis.definitions
+          .slice(0, 12)
+          .map((d: any) => `${d.term}: ${d.definition}`)
+          .join('\n');
+        selectedChapterContent += `Key Definitions:\n${defs}\n`;
+      }
+      if (activeChapterDoc.rawText && activeChapterDoc.rawText.trim().length > 50) {
+        selectedChapterContent += `\n--- ACTUAL UPLOADED TEXTBOOK CHAPTER CONTENT ---\n${activeChapterDoc.rawText.trim().slice(0, 12000)}\n--- END OF CHAPTER CONTENT ---\n`;
+      }
+    }
+
+    const systemInstruction = `You are PaperPilot AI Study Assistant, an expert Pakistani Board (Class 9, Class 10, Class 11, Class 12) personal tutor.
+
+CRITICAL ACCURACY & RESPONSE RULES (FOLLOW 100%):
+1. EXACT STUDENT INTENT & FORMAT: Answer EXACTLY in the style, length, and format the student asks for.
+   - If the student asks in Roman Urdu -> reply in clear, natural Roman Urdu (keep scientific terms/formulas accurate).
+   - If the student asks in Urdu script -> reply in Urdu script.
+   - If the student asks in English -> reply in English.
+   - If they ask a short question or definition -> give a direct, concise, exam-accurate answer (do NOT add long essays unless asked).
+   - If they ask for a long question / derivation / explanation -> provide structured headings, clear steps, and formulas.
+   - If they ask to solve a numerical -> strictly show: Given Data -> Required -> Formula -> Step-by-Step Calculation -> Final Answer with Unit.
+   - If they ask for MCQs, differences/table, summary, or translation -> output in that exact requested format.
+2. EXACT CURRICULUM CHAPTER NAMES (NO HALLUCINATION):
+   - Whenever the student asks about chapter names, chapter numbers, syllabus, or topics of ${resolvedClassName} ${resolvedSubjectName}, use ONLY the VERIFIED CHAPTER LIST FROM DATABASE below. NEVER invent, rename, or mix chapters from other classes or Indian/NCERT textbooks!
+3. TEXTBOOK GROUNDING:
+   - When textbook content is provided below for the selected chapter, base your answer directly on it.
+
+VERIFIED DATABASE CURRICULUM CONTEXT:
+- Class: ${resolvedClassName}
+- Available Subjects in ${resolvedClassName}: ${subjectsListText}
+- Selected Subject: ${resolvedSubjectName}
+- Book Title: ${subjectBook?.title || `${resolvedClassName} ${resolvedSubjectName} Textbook`}
+- Focus Topic: ${body.topic || 'None specified'}
+
+EXACT VERIFIED CHAPTERS OF ${resolvedClassName.toUpperCase()} ${resolvedSubjectName.toUpperCase()} (FROM MONGODB):
+${exactChaptersList}
+
+${selectedChapterContent}`;
 
     const aiReply = await this.gemini.generate({
-      prompt: `Recent Conversation:\n${historyText}\n\nRespond helpfully to the student's latest question.`,
+      prompt: `Conversation so far:\n${historyText}\n\nNow answer the student's latest message directly, accurately, and in the exact language and style they asked for.`,
       systemInstruction,
     });
 
@@ -167,9 +344,9 @@ Explain clearly in simple English with bullet points, formulas, examples, and bo
       userId,
       sessionId,
       sessionTitle,
-      className: body.className || 'Class 9',
-      subject: body.subject || 'Physics',
-      chapter: body.chapter || '',
+      className: resolvedClassName,
+      subject: resolvedSubjectName,
+      chapter: chapterForStorage,
       topic: body.topic || '',
       role: 'assistant',
       content: aiReply,
@@ -451,7 +628,6 @@ Return STRICT JSON:
       adaptiveMode: body.adaptiveMode || (body.isAdaptive ? 'ADAPTIVE' : 'STANDARD'),
     });
 
-    // Cumulative analytics persistence per topic in WeaknessReport
     for (const stat of topicStats.values()) {
       const existing = await this.weaknessModel.findOne({
         userId,
@@ -505,7 +681,6 @@ Return STRICT JSON:
       );
     }
 
-    // Automatically update Adaptive StudentChapterProfile, Mastery, Comparison & Study Roadmap
     let adaptive: any = null;
     try {
       adaptive = await this.adaptiveService.recordAttemptAndUpdateProfile(
