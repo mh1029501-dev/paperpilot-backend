@@ -106,14 +106,35 @@ export class Book {
   @Prop({ required: true, trim: true })
   title: string;
 
+  @Prop({ enum: ['NEW', 'OLD'], default: 'NEW' })
+  bookType: string;
+
   @Prop({ default: '' })
   author: string;
+
+  @Prop({ default: '' })
+  board: string;
+
+  @Prop({ default: '' })
+  semester: string;
+
+  @Prop({ default: '' })
+  academicYear: string;
 
   @Prop({ default: '' })
   edition: string;
 
   @Prop({ default: '' })
   description: string;
+
+  @Prop({ default: '' })
+  coverImageUrl: string;
+
+  @Prop({ default: '' })
+  fullPlaylistUrl: string;
+
+  @Prop({ default: '' })
+  fullPlaylistTitle: string;
 
   @Prop({ type: Types.ObjectId, ref: 'ClassLevel', required: true, index: true })
   classId: Types.ObjectId;
@@ -124,7 +145,7 @@ export class Book {
   @Prop({ type: Types.ObjectId, ref: 'EducationBoard', default: null })
   boardId: Types.ObjectId | null;
 
-  @Prop({ required: true })
+  @Prop({ default: '' })
   pdfUrl: string;
 
   @Prop({ default: '' })
@@ -165,14 +186,32 @@ export class Chapter {
   @Prop({ required: true })
   number: number;
 
+  @Prop({ default: 0 })
+  order: number;
+
   @Prop({ required: true, trim: true })
   title: string;
+
+  @Prop({ default: '' })
+  description: string;
 
   @Prop({ type: Types.ObjectId, ref: 'Subject', required: true })
   subjectId: Types.ObjectId;
 
   @Prop({ type: Types.ObjectId, ref: 'Book', default: null, index: true })
   bookId: Types.ObjectId | null;
+
+  @Prop({ default: '' })
+  pdfUrl: string;
+
+  @Prop({ default: '' })
+  notesUrl: string;
+
+  @Prop({ type: [Object], default: [] })
+  videoLinks: { title: string; url: string; duration?: string }[];
+
+  @Prop({ type: [Object], default: [] })
+  resources: { title: string; url: string; type?: string }[];
 
   @Prop({ default: '' })
   overview: string;
@@ -539,7 +578,6 @@ export class UploadedFile {
 export type UploadedFileDocument = HydratedDocument<UploadedFile>;
 export const UploadedFileSchema = SchemaFactory.createForClass(UploadedFile);
 
-// AI Generated Papers by Admin/Teacher OR Personalized Student Papers
 @Schema({ timestamps: true })
 export class GeneratedPaper {
   @Prop({ type: Types.ObjectId, ref: 'User', default: null, index: true })
