@@ -97,6 +97,22 @@ export class TextbookQuizService {
       .trim();
   }
 
+  // Fuzzy word match to handle minor student spelling typos (e.g. "physocal" -> "physical")
+  private isFuzzyWordMatch(a: string, b: string): boolean {
+    if (!a || !b) return false;
+    if (a === b || a.includes(b) || b.includes(a)) return true;
+    if (Math.abs(a.length - b.length) > 2 || Math.min(a.length, b.length) < 4) {
+      return false;
+    }
+    let mismatches = 0;
+    const minLen = Math.min(a.length, b.length);
+    for (let i = 0; i < minLen; i++) {
+      if (a[i] !== b[i]) mismatches += 1;
+      if (mismatches > 2) return false;
+    }
+    return mismatches <= 2;
+  }
+
   private extractPrintedPageNumber(pageText: string): number | null {
     const lines = String(pageText || '')
       .split('\n')
@@ -553,16 +569,15 @@ Return STRICT JSON:
 
     const chapterTextForAi = (pageBlocks || chapter.rawText || '').slice(
       0,
-      42000,
+      46000,
     );
 
-    const systemInstruction = `You are an expert Pakistani Textbook Content Extractor for PaperPilot AI (${className} ${subjectName}).
-Extract ALL topics, subtopics, original textbook wording, definitions, scientific concepts, formulas/equations, numerical problems, solved examples, tables/diagrams, and exercise questions strictly from the provided chapter pages.
-STRICT RULES:
-- Use ONLY the actual textbook content provided below.
-- Do NOT invent topics or facts that do not appear in this chapter.
-- Preserve exact textbook terminology and accurate startPdfPage / endPdfPage numbers within [${startPage}, ${endPage}].
-- Include an "Exercises & Numericals" topic if the chapter has an end-of-chapter exercise section.
+    const systemInstruction = `You are an expert Pakistani Textbook Topic & Content Extractor for PaperPilot AI (${className} ${subjectName}).
+CRITICAL MANDATE:
+- Break this chapter into EVERY SINGLE numbered section / major heading that appears in the textbook pages (for example: "${chapter.number}.1 ...", "${chapter.number}.2 ...", "${chapter.number}.3 ...", "${chapter.number}.4 ...", etc., PLUS a final "Chapter ${chapter.number} Exercises & Numericals" topic).
+- NEVER collapse the entire chapter into 1 single topic! A real textbook chapter has 5 to 14 distinct topics.
+- For EVERY topic, capture its exact startPdfPage and endPdfPage within [${startPage}, ${endPage}], original textbook concepts, exact definitions, formulas/equations, solved examples, numerical problems, diagrams/tables, and exercises.
+- Use ONLY the actual textbook pages provided below — do NOT invent content outside the provided pages.
 - Return STRICT JSON only.`;
 
     const prompt = `Textbook: "${b.title}" (${className} ${subjectName})
@@ -573,26 +588,39 @@ PDF Page Range: ${startPage} to ${endPage}
 ${chapterTextForAi}
 --- END OF CHAPTER PAGES ---
 
-Extract every major topic in this chapter in STRICT JSON:
+Extract EVERY individual numbered section/heading in Chapter ${chapter.number} as a SEPARATE object in the "topics" array (aim for 6 to 14 distinct topics covering every page from ${startPage} to ${endPage}):
 {
   "overview": "2-3 sentence summary grounded strictly in this chapter",
   "topics": [
     {
-      "topicName": "Exact topic heading from textbook",
-      "subtopics": ["Subtopic 1", "Subtopic 2"],
+      "topicName": "${chapter.number}.1 Exact First Section Heading From Book",
+      "subtopics": ["Subheading A", "Subheading B"],
       "startPdfPage": ${startPage},
-      "endPdfPage": ${Math.min(endPage, startPage + 2)},
-      "content": "Detailed original textbook concepts and explanations for this topic (150-350 words)",
+      "endPdfPage": ${Math.min(endPage, startPage + 1)},
+      "content": "Concise textbook concepts & original wording for this specific topic (100-220 words)",
       "definitions": [
         { "term": "Exact term", "definition": "Exact textbook definition", "pdfPage": ${startPage} }
       ],
       "formulas": [
-        { "name": "Formula name", "formula": "Exact formula/equation & units", "pdfPage": ${startPage} }
+        { "name": "Formula name", "formula": "Exact equation & SI unit", "pdfPage": ${startPage} }
       ],
-      "examples": ["Solved example summary with values & result"],
-      "numericals": ["Numerical problem statement from textbook"],
-      "exercises": ["Exercise MCQ / Short / Long question from textbook"],
-      "diagramsAndTables": ["Important diagram, figure, or table described on these pages"]
+      "examples": ["Worked example summary"],
+      "numericals": ["Numerical problem from this topic"],
+      "exercises": ["Exercise question related to this topic"],
+      "diagramsAndTables": ["Diagram or table shown on these pages"]
+    },
+    {
+      "topicName": "${chapter.number}.2 Exact Second Section Heading From Book",
+      "subtopics": ["Subheading"],
+      "startPdfPage": ${Math.min(endPage, startPage + 2)},
+      "endPdfPage": ${Math.min(endPage, startPage + 3)},
+      "content": "Textbook explanation for section ${chapter.number}.2...",
+      "definitions": [],
+      "formulas": [],
+      "examples": [],
+      "numericals": [],
+      "exercises": [],
+      "diagramsAndTables": []
     }
   ]
 }`;
@@ -601,7 +629,7 @@ Extract every major topic in this chapter in STRICT JSON:
       prompt,
       systemInstruction,
       expectJson: true,
-      role: 'extraction',
+      role: 'primary',
     });
 
     const rawTopics = Array.isArray(aiExtracted?.topics)
@@ -891,7 +919,7 @@ Extract every major topic in this chapter in STRICT JSON:
   }
 
   async getStudentCatalog(userId: string): Promise<any> {
-    const [books, profile] = await Promise.all([
+    const [books, profile, topicBookCounts] = await Promise.all([
       this.bookModel
         .find({ isPublished: true })
         .populate('classId', 'name order subtitle')
@@ -899,7 +927,15 @@ Extract every major topic in this chapter in STRICT JSON:
         .sort({ createdAt: -1 })
         .lean(),
       this.profileModel.findOne({ userId }).lean(),
+      this.topicModel.aggregate([
+        { $group: { _id: '$bookId', count: { $sum: 1 } } },
+      ]),
     ]);
+
+    const topicCountByBook = new Map<string, number>();
+    for (const row of topicBookCounts) {
+      topicCountByBook.set(String(row._id), row.count);
+    }
 
     const classMap = new Map<
       string,
@@ -940,10 +976,12 @@ Extract every major topic in this chapter in STRICT JSON:
       }
 
       const clsEntry = classMap.get(clsName)!;
-      const isReady = b.processingStatus === 'COMPLETED';
+      const hasExtractedTopics =
+        (topicCountByBook.get(b._id.toString()) || 0) > 0;
+      const isReady = b.processingStatus === 'COMPLETED' || hasExtractedTopics;
 
       const existing = clsEntry.subjects.get(subjName);
-      if (!existing || (isReady && existing.processingStatus !== 'COMPLETED')) {
+      if (!existing || (isReady && !existing.isReadyForQuiz)) {
         clsEntry.subjects.set(subjName, {
           subjectId: b.subjectId._id.toString(),
           subjectName: subjName,
@@ -997,8 +1035,10 @@ Extract every major topic in this chapter in STRICT JSON:
       { $group: { _id: '$chapterId', count: { $sum: 1 } } },
     ]);
     const countMap = new Map<string, number>();
+    let totalTopicsInBook = 0;
     for (const tc of topicCounts) {
       countMap.set(String(tc._id), tc.count);
+      totalTopicsInBook += tc.count;
     }
 
     return {
@@ -1011,7 +1051,8 @@ Extract every major topic in this chapter in STRICT JSON:
         processingStatus: book.processingStatus || 'UPLOADED',
         processingProgress: book.processingProgress || 0,
         processingMessage: book.processingMessage || '',
-        isReadyForQuiz: book.processingStatus === 'COMPLETED',
+        isReadyForQuiz:
+          book.processingStatus === 'COMPLETED' || totalTopicsInBook > 0,
       },
       chapters: chapters.map((ch: any) => ({
         id: ch._id.toString(),
@@ -1026,7 +1067,9 @@ Extract every major topic in this chapter in STRICT JSON:
           ch.totalChapterPages ||
           Math.max(1, (ch.endPdfPage || 1) - (ch.startPdfPage || 1) + 1),
         topicsCount: countMap.get(ch._id.toString()) || 0,
-        topicsExtracted: Boolean(ch.topicsExtracted),
+        topicsExtracted:
+          Boolean(ch.topicsExtracted) ||
+          (countMap.get(ch._id.toString()) || 0) > 0,
       })),
     };
   }
@@ -1067,6 +1110,7 @@ Extract every major topic in this chapter in STRICT JSON:
 
     const b: any = book;
     const ch: any = chapter;
+    const chapterReady = topics.length > 0;
 
     return {
       book: {
@@ -1076,7 +1120,7 @@ Extract every major topic in this chapter in STRICT JSON:
         subjectName: b.subjectId?.name || '',
         totalPages: b.totalPages || 0,
         processingStatus: b.processingStatus || 'UPLOADED',
-        isReadyForQuiz: b.processingStatus === 'COMPLETED',
+        isReadyForQuiz: b.processingStatus === 'COMPLETED' || chapterReady,
       },
       chapter: {
         id: ch._id.toString(),
@@ -1090,6 +1134,7 @@ Extract every major topic in this chapter in STRICT JSON:
         totalChapterPages:
           ch.totalChapterPages ||
           Math.max(1, (ch.endPdfPage || 1) - (ch.startPdfPage || 1) + 1),
+        isReadyForQuiz: chapterReady,
       },
       topics: topics.map((t: any) => ({
         id: t._id.toString(),
@@ -1184,9 +1229,10 @@ Extract every major topic in this chapter in STRICT JSON:
     const b: any = book;
     const ch: any = chapter;
 
-    if (b.processingStatus !== 'COMPLETED' || allChapterTopics.length === 0) {
+    // Unlock chapter as soon as its topics are extracted (don't block Ch 1 if Ch 9 is still pending!)
+    if (allChapterTopics.length === 0) {
       throw new BadRequestException(
-        'This textbook has not finished AI processing yet. Please ask Admin to complete textbook processing before generating quizzes.',
+        `Chapter ${ch.number}: ${ch.title} has not finished topic extraction yet. Please run "Re-extract Topics" or "Process with AI" in Admin Panel → Books.`,
       );
     }
 
@@ -1220,8 +1266,9 @@ Extract every major topic in this chapter in STRICT JSON:
     let promptMatchedTopics: any[] = [];
     if (customPrompt) {
       const promptNorm = this.normalizeText(customPrompt);
+      const promptWords = promptNorm.split(' ').filter((w) => w.length >= 4);
       const asksAllTopics =
-        /\b(all topics|complete chapter|whole chapter|full chapter|entire chapter|exercises|exercise)\b/i.test(
+        /\b(all topics|complete chapter|whole chapter|full chapter|entire chapter|exercises|exercise|numerical|numericals|formulas|definitions)\b/i.test(
           customPrompt,
         );
 
@@ -1229,22 +1276,24 @@ Extract every major topic in this chapter in STRICT JSON:
         promptMatchedTopics = [...allChapterTopics];
       } else {
         for (const t of allChapterTopics as any[]) {
-          const tNorm = this.normalizeText(t.topicName);
-          const subMatch = (t.subtopics || []).some((sub: string) => {
-            const sNorm = this.normalizeText(sub);
-            return sNorm.length >= 4 && promptNorm.includes(sNorm);
-          });
-          const topicWords = tNorm.split(' ').filter((w) => w.length >= 4);
-          const matchingWords = topicWords.filter((w) =>
-            promptNorm.includes(w),
+          const combinedTopicText = this.normalizeText(
+            `${t.topicName} ${(t.subtopics || []).join(' ')}`,
           );
-          const wordRatio =
-            topicWords.length > 0 ? matchingWords.length / topicWords.length : 0;
+          const topicWords = combinedTopicText
+            .split(' ')
+            .filter((w) => w.length >= 4);
+
+          const fuzzyHits = topicWords.filter((tw) =>
+            promptWords.some((pw) => this.isFuzzyWordMatch(tw, pw)),
+          );
+          const ratio =
+            topicWords.length > 0 ? fuzzyHits.length / topicWords.length : 0;
 
           if (
-            (tNorm.length >= 4 && promptNorm.includes(tNorm)) ||
-            subMatch ||
-            wordRatio >= 0.55
+            fuzzyHits.length >= 2 ||
+            ratio >= 0.4 ||
+            (combinedTopicText.length >= 4 &&
+              promptNorm.includes(this.normalizeText(t.topicName)))
           ) {
             promptMatchedTopics.push(t);
           }
@@ -1267,7 +1316,7 @@ Extract every major topic in this chapter in STRICT JSON:
 
               for (const s of scored) {
                 if (
-                  s.score >= 0.56 &&
+                  s.score >= 0.5 &&
                   !promptMatchedTopics.some(
                     (m) => m._id.toString() === s.topic._id.toString(),
                   )
@@ -1277,7 +1326,7 @@ Extract every major topic in this chapter in STRICT JSON:
               }
             }
           } catch {
-            // Fall back to lexical matching
+            // Fall back to fuzzy lexical matching
           }
         }
 
@@ -1385,7 +1434,7 @@ ABSOLUTE RULES:
 2. NEVER invent facts or ask questions from outside Chapter ${ch.number}: ${ch.title}.
 3. Every question MUST use one of these EXACT topic names in its "topic" field: ${finalTopics.map((t: any) => `"${t.topicName}"`).join(', ')}.
 4. Every question MUST include an accurate integer "sourcePdfPage" within [${ch.startPdfPage || 1}, ${ch.endPdfPage || 1}] pointing to the real textbook page where the concept appears.
-5. Distribute questions cleanly across all selected/requested topics. If the student's custom prompt specifically asks for numericals, formulas, definitions, or exercises, prioritize those from the textbook content.
+5. Strictly honor the student's Custom AI Prompt (even if it has minor spelling typos like "physocal" -> "physical"). If the student asks for specific subtopics (e.g. "physical quantities and non-physical quantities"), numericals, formulas, definitions, or exercises, focus the questions specifically on that textbook section!
 6. Avoid repeating previously attempted questions.
 7. Every MCQ must have EXACTLY 4 distinct options, 1 unambiguous correct answer matching options[correctIndex], and a clear textbook-grounded explanation.
 8. Return STRICT JSON only.`;
