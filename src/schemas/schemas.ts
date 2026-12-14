@@ -3,19 +3,19 @@ import { HydratedDocument, Types } from 'mongoose';
 
 @Schema({ timestamps: true })
 export class User {
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   fullName: string;
 
-  @Prop({ required: true, unique: true, lowercase: true, trim: true })
+  @Prop({ type: String, required: true, unique: true, lowercase: true, trim: true })
   email: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   passwordHash: string;
 
-  @Prop({ enum: ['STUDENT', 'ADMIN'], default: 'STUDENT' })
+  @Prop({ type: String, enum: ['STUDENT', 'ADMIN'], default: 'STUDENT' })
   role: string;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isActive: boolean;
 }
 export type UserDocument = HydratedDocument<User>;
@@ -26,22 +26,22 @@ export class StudentProfile {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, unique: true })
   userId: Types.ObjectId;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   avatarUrl: string;
 
-  @Prop({ default: 'Matric (SSC)' })
+  @Prop({ type: String, default: 'Matric (SSC)' })
   educationLevel: string;
 
-  @Prop({ default: 'Class 9' })
+  @Prop({ type: String, default: 'Class 9' })
   className: string;
 
-  @Prop({ default: 'FBISE' })
+  @Prop({ type: String, default: 'FBISE' })
   boardName: string;
 
   @Prop({ type: [String], default: [] })
   subjects: string[];
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   institution: string;
 }
 export type StudentProfileDocument = HydratedDocument<StudentProfile>;
@@ -49,13 +49,13 @@ export const StudentProfileSchema = SchemaFactory.createForClass(StudentProfile)
 
 @Schema({ timestamps: true })
 export class EducationBoard {
-  @Prop({ required: true, unique: true })
+  @Prop({ type: String, required: true, unique: true })
   name: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   shortName: string;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isActive: boolean;
 }
 export type EducationBoardDocument = HydratedDocument<EducationBoard>;
@@ -63,16 +63,16 @@ export const EducationBoardSchema = SchemaFactory.createForClass(EducationBoard)
 
 @Schema({ timestamps: true })
 export class ClassLevel {
-  @Prop({ required: true, unique: true })
+  @Prop({ type: String, required: true, unique: true })
   name: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   subtitle: string;
 
-  @Prop({ default: 1 })
+  @Prop({ type: Number, default: 1 })
   order: number;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isActive: boolean;
 }
 export type ClassLevelDocument = HydratedDocument<ClassLevel>;
@@ -80,7 +80,7 @@ export const ClassLevelSchema = SchemaFactory.createForClass(ClassLevel);
 
 @Schema({ timestamps: true })
 export class Subject {
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   name: string;
 
   @Prop({ type: Types.ObjectId, ref: 'ClassLevel', required: true })
@@ -89,13 +89,13 @@ export class Subject {
   @Prop({ type: Types.ObjectId, ref: 'EducationBoard', default: null })
   boardId: Types.ObjectId;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   description: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   bookPdfUrl: string;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isActive: boolean;
 }
 export type SubjectDocument = HydratedDocument<Subject>;
@@ -103,16 +103,16 @@ export const SubjectSchema = SchemaFactory.createForClass(Subject);
 
 @Schema({ timestamps: true })
 export class Book {
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   title: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   author: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   edition: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   description: string;
 
   @Prop({ type: Types.ObjectId, ref: 'ClassLevel', required: true, index: true })
@@ -124,34 +124,63 @@ export class Book {
   @Prop({ type: Types.ObjectId, ref: 'EducationBoard', default: null })
   boardId: Types.ObjectId | null;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   pdfUrl: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   cloudinaryPublicId: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   originalFileName: string;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   fileSizeBytes: number;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   totalPages: number;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   totalChapters: number;
 
   @Prop({
+    type: String,
     enum: ['PENDING', 'EXTRACTED', 'FAILED'],
     default: 'PENDING',
   })
   extractionStatus: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   extractionError: string;
 
-  @Prop({ default: true })
+  @Prop({
+    type: String,
+    enum: [
+      'UPLOADED',
+      'PROCESSING',
+      'EXTRACTING_PAGES',
+      'DETECTING_CHAPTERS',
+      'EXTRACTING_TOPICS',
+      'GENERATING_EMBEDDINGS',
+      'COMPLETED',
+      'FAILED',
+    ],
+    default: 'UPLOADED',
+  })
+  processingStatus: string;
+
+  @Prop({ type: Number, default: 0 })
+  processingProgress: number;
+
+  @Prop({ type: String, default: '' })
+  processingMessage: string;
+
+  @Prop({ type: Boolean, default: false })
+  embeddingsReady: boolean;
+
+  @Prop({ type: Date, default: null })
+  processedAt: Date | null;
+
+  @Prop({ type: Boolean, default: true })
   isPublished: boolean;
 
   @Prop({ type: Types.ObjectId, ref: 'User', default: null })
@@ -162,10 +191,10 @@ export const BookSchema = SchemaFactory.createForClass(Book);
 
 @Schema({ timestamps: true })
 export class Chapter {
-  @Prop({ required: true })
+  @Prop({ type: Number, required: true })
   number: number;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   title: string;
 
   @Prop({ type: Types.ObjectId, ref: 'Subject', required: true })
@@ -174,14 +203,35 @@ export class Chapter {
   @Prop({ type: Types.ObjectId, ref: 'Book', default: null, index: true })
   bookId: Types.ObjectId | null;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   overview: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   rawText: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   pageRange: string;
+
+  @Prop({ type: Number, default: 0 })
+  startPdfPage: number;
+
+  @Prop({ type: Number, default: 0 })
+  endPdfPage: number;
+
+  @Prop({ type: Number, default: 0 })
+  printedStartPage: number;
+
+  @Prop({ type: Number, default: 0 })
+  printedEndPage: number;
+
+  @Prop({ type: Number, default: 0 })
+  totalChapterPages: number;
+
+  @Prop({ type: Boolean, default: false })
+  pageRangeVerified: boolean;
+
+  @Prop({ type: Boolean, default: false })
+  topicsExtracted: boolean;
 
   @Prop({ type: [String], default: [] })
   topics: string[];
@@ -189,19 +239,20 @@ export class Chapter {
   @Prop({ type: [String], default: [] })
   importantTopics: string[];
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   inShortSyllabus: boolean;
 
   @Prop({ type: Object, default: null })
   aiAnalysis: Record<string, any> | null;
 
   @Prop({
+    type: String,
     enum: ['PENDING', 'DRAFT', 'APPROVED'],
     default: 'PENDING',
   })
   analysisStatus: string;
 
-  @Prop({ default: false })
+  @Prop({ type: Boolean, default: false })
   isAnalysisPublished: boolean;
 
   @Prop({ type: Date, default: null })
@@ -218,34 +269,34 @@ export const ChapterSchema = SchemaFactory.createForClass(Chapter);
 
 @Schema({ timestamps: true })
 export class RecordedLecture {
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   title: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   description: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   youtubeUrl: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   videoUrl: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   cloudinaryPublicId: string;
 
-  @Prop({ enum: ['YOUTUBE', 'UPLOAD', 'URL'], default: 'YOUTUBE' })
+  @Prop({ type: String, enum: ['YOUTUBE', 'UPLOAD', 'URL'], default: 'YOUTUBE' })
   videoSource: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   playlistUrl: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   thumbnailUrl: string;
 
-  @Prop({ default: '25:00' })
+  @Prop({ type: String, default: '25:00' })
   duration: string;
 
-  @Prop({ default: 'PaperPilot Faculty' })
+  @Prop({ type: String, default: 'PaperPilot Faculty' })
   instructor: string;
 
   @Prop({ type: Types.ObjectId, ref: 'ClassLevel', required: true })
@@ -257,13 +308,13 @@ export class RecordedLecture {
   @Prop({ type: Types.ObjectId, ref: 'Chapter', required: true })
   chapterId: Types.ObjectId;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   topic: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   notes: string;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isPublished: boolean;
 }
 export type RecordedLectureDocument = HydratedDocument<RecordedLecture>;
@@ -277,13 +328,13 @@ export class LectureProgress {
   @Prop({ type: Types.ObjectId, ref: 'RecordedLecture', required: true })
   lectureId: Types.ObjectId;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   progressPercent: number;
 
-  @Prop({ default: false })
+  @Prop({ type: Boolean, default: false })
   completed: boolean;
 
-  @Prop({ default: Date.now })
+  @Prop({ type: Date, default: Date.now })
   lastWatchedAt: Date;
 }
 export type LectureProgressDocument = HydratedDocument<LectureProgress>;
@@ -292,7 +343,7 @@ LectureProgressSchema.index({ userId: 1, lectureId: 1 }, { unique: true });
 
 @Schema({ timestamps: true })
 export class PastPaper {
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   title: string;
 
   @Prop({ type: Types.ObjectId, ref: 'ClassLevel', required: true })
@@ -304,19 +355,19 @@ export class PastPaper {
   @Prop({ type: Types.ObjectId, ref: 'Subject', required: true })
   subjectId: Types.ObjectId;
 
-  @Prop({ required: true, index: true })
+  @Prop({ type: Number, required: true, index: true })
   examYear: number;
 
-  @Prop({ enum: ['Annual', 'Supplementary'], default: 'Annual' })
+  @Prop({ type: String, enum: ['Annual', 'Supplementary'], default: 'Annual' })
   examType: string;
 
-  @Prop({ default: 65 })
+  @Prop({ type: Number, default: 65 })
   totalMarks: number;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   fileUrl: string;
 
-  @Prop({ enum: ['pdf', 'image'], default: 'pdf' })
+  @Prop({ type: String, enum: ['pdf', 'image'], default: 'pdf' })
   fileType: string;
 
   @Prop({ type: Object, default: null })
@@ -330,22 +381,22 @@ export class PaperAnalysis {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true })
   userId: Types.ObjectId;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   fileName: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   fileUrl: string;
 
-  @Prop({ default: 'pdf' })
+  @Prop({ type: String, default: 'pdf' })
   fileType: string;
 
-  @Prop({ default: 'Class 9' })
+  @Prop({ type: String, default: 'Class 9' })
   className: string;
 
-  @Prop({ default: 'General' })
+  @Prop({ type: String, default: 'General' })
   subject: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   summary: string;
 
   @Prop({ type: [Object], default: [] })
@@ -365,28 +416,28 @@ export class AiChatMessage {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   userId: Types.ObjectId;
 
-  @Prop({ required: true, index: true })
+  @Prop({ type: String, required: true, index: true })
   sessionId: string;
 
-  @Prop({ default: 'Study Session' })
+  @Prop({ type: String, default: 'Study Session' })
   sessionTitle: string;
 
-  @Prop({ default: 'Class 9' })
+  @Prop({ type: String, default: 'Class 9' })
   className: string;
 
-  @Prop({ default: 'Physics' })
+  @Prop({ type: String, default: 'Physics' })
   subject: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   chapter: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   topic: string;
 
-  @Prop({ enum: ['user', 'assistant'], required: true })
+  @Prop({ type: String, enum: ['user', 'assistant'], required: true })
   role: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   content: string;
 }
 export type AiChatMessageDocument = HydratedDocument<AiChatMessage>;
@@ -397,49 +448,65 @@ export class QuizAttempt {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   userId: Types.ObjectId;
 
-  @Prop({ required: true })
+  @Prop({ type: Types.ObjectId, ref: 'Book', default: null })
+  bookId: Types.ObjectId | null;
+
+  @Prop({ type: Types.ObjectId, ref: 'Chapter', default: null })
+  chapterId: Types.ObjectId | null;
+
+  @Prop({ type: String, required: true })
   className: string;
 
-  @Prop({ default: 'FBISE' })
+  @Prop({ type: String, default: 'FBISE' })
   board: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   subject: string;
 
-  @Prop({ default: 'All Chapters' })
+  @Prop({ type: String, default: 'All Chapters' })
   chapter: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: Number, default: null })
+  chapterNumber: number | null;
+
+  @Prop({ type: String, default: '' })
   topic: string;
 
-  @Prop({ default: 'Medium' })
+  @Prop({ type: String, default: '' })
+  customPrompt: string;
+
+  @Prop({ type: String, default: 'Medium' })
   difficulty: string;
 
-  @Prop({ default: 'MCQs' })
+  @Prop({ type: String, default: 'MCQs' })
   questionType: string;
 
   @Prop({ type: [Object], default: [] })
   questions: Record<string, any>[];
 
-  @Prop({ required: true })
+  @Prop({ type: Number, required: true })
   totalQuestions: number;
 
-  @Prop({ required: true })
+  @Prop({ type: Number, required: true })
   correctCount: number;
 
-  @Prop({ required: true })
+  @Prop({ type: Number, default: 0 })
+  unansweredCount: number;
+
+  @Prop({ type: Number, required: true })
   score: number;
 
-  @Prop({ required: true })
+  @Prop({ type: Number, required: true })
   totalMarks: number;
 
-  @Prop({ required: true })
+  @Prop({ type: Number, required: true })
   percentage: number;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   timeTakenSeconds: number;
 
   @Prop({
+    type: String,
     enum: ['Beginner', 'Intermediate', 'Advanced'],
     default: 'Beginner',
   })
@@ -457,26 +524,35 @@ export class QuizAttempt {
   @Prop({ type: [String], default: [] })
   weakTopics: string[];
 
-  @Prop({ default: 'AI_QUIZ' })
-  sourceType: string;
+  @Prop({ type: String, default: '' })
+  aiFeedback: string;
 
-  @Prop({ type: Types.ObjectId, ref: 'GeneratedPaper', default: null })
-  paperId: Types.ObjectId | null;
+  @Prop({ type: [Object], default: [] })
+  recommendedLectures: Record<string, any>[];
 
   @Prop({ type: Number, default: null })
-  chapterNumber: any;
+  previousScore: number | null;
+
+  @Prop({ type: Number, default: null })
+  improvementDelta: number | null;
 
   @Prop({ type: Boolean, default: false })
   isAdaptive: boolean;
 
-  @Prop({ type: String, default: 'STANDARD' })
+  @Prop({ type: String, default: '' })
   adaptiveMode: string;
 
   @Prop({ type: [Object], default: [] })
   skillBreakdown: Record<string, any>[];
 
   @Prop({ type: Object, default: null })
-  comparisonMeta: any;
+  comparisonMeta: Record<string, any> | null;
+
+  @Prop({ type: String, default: 'AI_QUIZ' })
+  sourceType: string;
+
+  @Prop({ type: Types.ObjectId, ref: 'GeneratedPaper', default: null })
+  paperId: Types.ObjectId | null;
 }
 export type QuizAttemptDocument = HydratedDocument<QuizAttempt>;
 export const QuizAttemptSchema = SchemaFactory.createForClass(QuizAttempt);
@@ -486,43 +562,43 @@ export class WeaknessReport {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true, index: true })
   userId: Types.ObjectId;
 
-  @Prop({ default: 'Class 9' })
+  @Prop({ type: String, default: 'Class 9' })
   className: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   subject: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   chapter: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   topic: string;
 
-  @Prop({ required: true })
+  @Prop({ type: Number, required: true })
   accuracy: number;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   questionsAttempted: number;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   correctCount: number;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   wrongCount: number;
 
-  @Prop({ enum: ['Weak', 'Moderate', 'Strong'], default: 'Weak' })
+  @Prop({ type: String, enum: ['Weak', 'Moderate', 'Strong'], default: 'Weak' })
   status: string;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   priorityScore: number;
 
-  @Prop({ default: 'Needs Revision' })
+  @Prop({ type: String, default: 'Needs Revision' })
   pattern: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   recommendation: string;
 
-  @Prop({ default: Date.now })
+  @Prop({ type: Date, default: Date.now })
   lastTestedAt: Date;
 }
 export type WeaknessReportDocument = HydratedDocument<WeaknessReport>;
@@ -533,49 +609,49 @@ export class UploadedFile {
   @Prop({ type: Types.ObjectId, ref: 'User', required: true })
   userId: Types.ObjectId;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   url: string;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   publicId: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   originalName: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   mimeType: string;
 
-  @Prop({ default: 0 })
+  @Prop({ type: Number, default: 0 })
   sizeBytes: number;
 
-  @Prop({ default: 'past-paper' })
+  @Prop({ type: String, default: 'past-paper' })
   category: string;
 }
 export type UploadedFileDocument = HydratedDocument<UploadedFile>;
 export const UploadedFileSchema = SchemaFactory.createForClass(UploadedFile);
 
-// AI Generated Papers by Admin/Teacher OR Personalized Student Papers
 @Schema({ timestamps: true })
 export class GeneratedPaper {
   @Prop({ type: Types.ObjectId, ref: 'User', default: null, index: true })
   userId: Types.ObjectId | null;
 
-  @Prop({ required: true, trim: true })
+  @Prop({ type: String, required: true, trim: true })
   title: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   className: string;
 
-  @Prop({ default: 'FBISE' })
+  @Prop({ type: String, default: 'FBISE' })
   boardName: string;
 
-  @Prop({ required: true })
+  @Prop({ type: String, required: true })
   subjectName: string;
 
-  @Prop({ default: 'All Chapters' })
+  @Prop({ type: String, default: 'All Chapters' })
   chapters: string;
 
   @Prop({
+    type: String,
     enum: [
       'BOARD_PATTERN',
       'SHORT_SYLLABUS',
@@ -587,31 +663,31 @@ export class GeneratedPaper {
   })
   category: string;
 
-  @Prop({ enum: ['EASY', 'MEDIUM', 'HARD'], default: 'MEDIUM' })
+  @Prop({ type: String, enum: ['EASY', 'MEDIUM', 'HARD'], default: 'MEDIUM' })
   difficulty: string;
 
-  @Prop({ default: 65 })
+  @Prop({ type: Number, default: 65 })
   totalMarks: number;
 
-  @Prop({ default: '2 Hours 30 Mins' })
+  @Prop({ type: String, default: '2 Hours 30 Mins' })
   timeAllowed: string;
 
-  @Prop({ default: 12 })
+  @Prop({ type: Number, default: 12 })
   mcqCount: number;
 
-  @Prop({ default: 10 })
+  @Prop({ type: Number, default: 10 })
   shortCount: number;
 
-  @Prop({ default: 3 })
+  @Prop({ type: Number, default: 3 })
   longCount: number;
 
-  @Prop({ default: '' })
+  @Prop({ type: String, default: '' })
   teacherPrompt: string;
 
   @Prop({ type: Object, required: true })
   paperContent: Record<string, any>;
 
-  @Prop({ default: false })
+  @Prop({ type: Boolean, default: false })
   isPersonalized: boolean;
 
   @Prop({ type: Object, default: null })
@@ -620,7 +696,7 @@ export class GeneratedPaper {
   @Prop({ type: Object, default: null })
   syllabusValidation: Record<string, any> | null;
 
-  @Prop({ default: true })
+  @Prop({ type: Boolean, default: true })
   isPublished: boolean;
 }
 export type GeneratedPaperDocument = HydratedDocument<GeneratedPaper>;

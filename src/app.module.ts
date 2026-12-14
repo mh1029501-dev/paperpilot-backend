@@ -14,6 +14,7 @@ import { FeaturesModule } from './features/features.module';
 import { BooksModule } from './books/books.module';
 import { PlaylistsModule } from './playlists/playlists.module';
 import { AdaptiveModule } from './adaptive/adaptive.module';
+import { TextbookQuizModule } from './textbook-quiz/textbook-quiz.module';
 import { HealthController } from './health/health.controller';
 
 @Module({
@@ -45,6 +46,7 @@ import { HealthController } from './health/health.controller';
     BooksModule,
     PlaylistsModule,
     AdaptiveModule,
+    TextbookQuizModule,
   ],
   controllers: [HealthController],
 })

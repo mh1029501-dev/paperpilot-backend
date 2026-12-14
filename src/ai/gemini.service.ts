@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+export type GeminiModelRole = 'primary' | 'reasoning' | 'extraction';
+
 export interface ChapterAiAnalysisResult {
   overview: string;
   importantTopics: string[];
@@ -21,25 +23,50 @@ export interface ChapterAiAnalysisResult {
 export class GeminiService {
   constructor(private config: ConfigService) {}
 
-  async generate({
+  getModelConfig() {
+    const primary =
+      this.config.get<string>('GEMINI_PRIMARY_MODEL') ||
+      this.config.get<string>('GEMINI_MODEL') ||
+      'gemini-4-hydrogen';
+    const reasoning =
+      this.config.get<string>('GEMINI_REASONING_MODEL') || 'gemini-4-neon';
+    const extraction =
+      this.config.get<string>('GEMINI_EXTRACTION_MODEL') ||
+      'gemini-3.5-flash-lite';
+    const embedding =
+      this.config.get<string>('GEMINI_EMBEDDING_MODEL') || 'gemini-embedding-2';
+
+    return { primary, reasoning, extraction, embedding };
+  }
+
+  private resolveModel(role: GeminiModelRole = 'primary', explicitModel?: string): string {
+    if (explicitModel && explicitModel.trim()) return explicitModel.trim();
+    const cfg = this.getModelConfig();
+    if (role === 'reasoning') return cfg.reasoning;
+    if (role === 'extraction') return cfg.extraction;
+    return cfg.primary;
+  }
+
+  private isGemini4Model(modelName: string): boolean {
+    return /^gemini-4-/i.test(modelName.trim());
+  }
+
+  private async callGenerateEndpoint({
+    apiKey,
+    model,
     prompt,
-    systemInstruction = '',
-    inlineData = null,
-    expectJson = false,
+    systemInstruction,
+    inlineData,
+    expectJson,
   }: {
+    apiKey: string;
+    model: string;
     prompt: string;
     systemInstruction?: string;
     inlineData?: { mimeType: string; base64Data: string } | null;
     expectJson?: boolean;
-  }) {
-    const apiKey = this.config.get<string>('GEMINI_API_KEY');
-    if (!apiKey) {
-      throw new Error('GEMINI_API_KEY is missing in .env');
-    }
-
-    const model =
-      this.config.get<string>('GEMINI_MODEL') || 'gemini-3.5-flash-lite';
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  }): Promise<any> {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
     const parts: any[] = [{ text: prompt }];
     if (inlineData) {
@@ -51,52 +78,199 @@ export class GeminiService {
       });
     }
 
+    const generationConfig: Record<string, any> = {};
+    if (!this.isGemini4Model(model)) {
+      generationConfig.temperature = 0.25;
+    }
+    if (expectJson) {
+      generationConfig.responseMimeType = 'application/json';
+    }
+
     const body: any = {
       contents: [{ role: 'user', parts }],
-      generationConfig: {
-        temperature: 0.3,
-        ...(expectJson ? { responseMimeType: 'application/json' } : {}),
-      },
+      ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
     };
 
     if (systemInstruction) {
       body.systemInstruction = { parts: [{ text: systemInstruction }] };
     }
 
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-      },
-      body: JSON.stringify(body),
-    });
+    let lastStatus = 0;
+    let lastErrText = '';
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        if (!text) {
+          throw new Error('Empty response received from Gemini AI.');
+        }
+
+        if (expectJson) {
+          return this.parseJsonSafe(text);
+        }
+        return text;
+      }
+
+      lastStatus = res.status;
+      lastErrText = await res.text();
+
+      // Retry once on transient 503/500/429
+      if ((res.status === 503 || res.status === 500) && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 900));
+        continue;
+      }
+      break;
+    }
+
+    const error: any = new Error(
+      `Gemini API Error (${lastStatus}) [${model}]: ${lastErrText}`,
+    );
+    error.statusCode = lastStatus;
+    throw error;
+  }
+
+  private parseJsonSafe(rawText: string): any {
+    const cleaned = String(rawText || '')
+      .replace(/```json/gi, '')
+      .replace(/```/g, '')
+      .trim();
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const firstObj = cleaned.indexOf('{');
+      const lastObj = cleaned.lastIndexOf('}');
+      if (firstObj !== -1 && lastObj > firstObj) {
+        try {
+          return JSON.parse(cleaned.slice(firstObj, lastObj + 1));
+        } catch {
+          // fall through
+        }
+      }
+      const firstArr = cleaned.indexOf('[');
+      const lastArr = cleaned.lastIndexOf(']');
+      if (firstArr !== -1 && lastArr > firstArr) {
+        return JSON.parse(cleaned.slice(firstArr, lastArr + 1));
+      }
+      throw new Error('Failed to parse structured JSON response from Gemini AI.');
+    }
+  }
+
+  async generate({
+    prompt,
+    systemInstruction = '',
+    inlineData = null,
+    expectJson = false,
+    role = 'primary',
+    model: explicitModel,
+  }: {
+    prompt: string;
+    systemInstruction?: string;
+    inlineData?: { mimeType: string; base64Data: string } | null;
+    expectJson?: boolean;
+    role?: GeminiModelRole;
+    model?: string;
+  }) {
+    const apiKey = this.config.get<string>('GEMINI_API_KEY');
+    if (!apiKey) {
+      throw new Error(
+        'GEMINI_API_KEY is missing in backend environment variables (.env).',
+      );
+    }
+
+    const targetModel = this.resolveModel(role, explicitModel);
+    const cfg = this.getModelConfig();
+
+    try {
+      return await this.callGenerateEndpoint({
+        apiKey,
+        model: targetModel,
+        prompt,
+        systemInstruction,
+        inlineData,
+        expectJson,
+      });
+    } catch (err: any) {
+      // If optional reasoning model (e.g., gemini-4-neon) or unavailable model fails with 403/404/429,
+      // gracefully fallback to primary/extraction model instead of crashing
+      const status = err?.statusCode || 0;
+      const fallbackOrder = [cfg.primary, cfg.extraction].filter(
+        (m) => m && m !== targetModel,
+      );
+
+      if ((status === 403 || status === 404 || status === 429) && fallbackOrder.length > 0) {
+        for (const fallbackModel of fallbackOrder) {
+          try {
+            return await this.callGenerateEndpoint({
+              apiKey,
+              model: fallbackModel,
+              prompt,
+              systemInstruction,
+              inlineData,
+              expectJson,
+            });
+          } catch {
+            // Try next fallback
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
+  async embedText(text: string): Promise<number[]> {
+    const apiKey = this.config.get<string>('GEMINI_API_KEY');
+    if (!apiKey) {
+      throw new Error(
+        'GEMINI_API_KEY is missing in backend environment variables (.env).',
+      );
+    }
+
+    const cleanText = String(text || '').trim().slice(0, 8000);
+    if (!cleanText) return [];
+
+    const { embedding: model } = this.getModelConfig();
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:embedContent`;
+
+    const tryEmbed = async (withDim: boolean) => {
+      const payload: any = {
+        content: { parts: [{ text: cleanText }] },
+        ...(withDim ? { outputDimensionality: 768 } : {}),
+      };
+      return fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(payload),
+      });
+    };
+
+    let res = await tryEmbed(true);
+    if (!res.ok && res.status === 400) {
+      res = await tryEmbed(false);
+    }
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`Gemini API Error (${res.status}): ${errText}`);
+      throw new Error(
+        `Gemini Embedding Error (${res.status}) [${model}]: ${errText}`,
+      );
     }
 
     const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-    if (!text) {
-      throw new Error('Empty response received from Gemini AI.');
-    }
-
-    if (expectJson) {
-      const cleaned = text.replace(/```json|```/g, '').trim();
-      try {
-        return JSON.parse(cleaned);
-      } catch {
-        const firstBrace = cleaned.indexOf('{');
-        const lastBrace = cleaned.lastIndexOf('}');
-        if (firstBrace !== -1 && lastBrace > firstBrace) {
-          return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
-        }
-        throw new Error('Failed to parse JSON response from Gemini AI.');
-      }
-    }
-    return text;
+    const values = data?.embedding?.values;
+    return Array.isArray(values) ? values.map((v: any) => Number(v) || 0) : [];
   }
 
   async analyzeBookChapter({
@@ -164,6 +338,7 @@ Requirements:
       prompt,
       systemInstruction,
       expectJson: true,
+      role: 'extraction',
     });
 
     return {

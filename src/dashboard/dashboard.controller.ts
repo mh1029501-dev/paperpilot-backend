@@ -30,8 +30,7 @@ export class DashboardController {
     private lectureModel: Model<RecordedLectureDocument>,
     @InjectModel(LectureProgress.name)
     private progressModel: Model<LectureProgressDocument>,
-    @InjectModel(QuizAttempt.name)
-    private quizModel: Model<QuizAttemptDocument>,
+    @InjectModel(QuizAttempt.name) private quizModel: Model<QuizAttemptDocument>,
     @InjectModel(PaperAnalysis.name)
     private analysisModel: Model<PaperAnalysisDocument>,
     @InjectModel(WeaknessReport.name)
@@ -99,11 +98,65 @@ export class DashboardController {
         : 0;
     const overallProgress =
       completedQuizzes > 0 || lecturesWatched > 0
-        ? Math.round((lectureRatio + avgQuizScore) / 2)
+        ? Math.round(
+            totalPublishedLectures > 0
+              ? (lectureRatio + avgQuizScore) / 2
+              : avgQuizScore,
+          )
         : 0;
 
-    const strongTopics = topicReports.filter((w: any) => w.accuracy >= 80);
-    const weakTopics = topicReports.filter((w: any) => w.accuracy < 80);
+    const strongTopics = topicReports.filter((w: any) => w.accuracy >= 75);
+    const weakTopics = topicReports.filter((w: any) => w.accuracy < 75);
+
+    // Chapter-wise performance & improvement tracking from real saved quiz attempts
+    const chapterMap = new Map<string, any>();
+    const chronological = [...quizAttempts].reverse();
+    for (const q of chronological as any[]) {
+      const key = `${q.className}::${q.subject}::${q.chapter}`;
+      const cur = chapterMap.get(key) || {
+        className: q.className,
+        subject: q.subject,
+        chapter: q.chapter,
+        attempts: 0,
+        firstScore: q.percentage || 0,
+        latestScore: q.percentage || 0,
+        bestScore: q.percentage || 0,
+        totalPct: 0,
+      };
+      cur.attempts += 1;
+      cur.latestScore = q.percentage || 0;
+      cur.bestScore = Math.max(cur.bestScore, q.percentage || 0);
+      cur.totalPct += q.percentage || 0;
+      chapterMap.set(key, cur);
+    }
+
+    const chapterPerformance = Array.from(chapterMap.values())
+      .map((c) => ({
+        className: c.className,
+        subject: c.subject,
+        chapter: c.chapter,
+        attempts: c.attempts,
+        averageScore: Math.round(c.totalPct / c.attempts),
+        firstScore: c.firstScore,
+        latestScore: c.latestScore,
+        bestScore: c.bestScore,
+        improvement: c.attempts > 1 ? c.latestScore - c.firstScore : 0,
+      }))
+      .sort((a, b) => b.attempts - a.attempts);
+
+    // Collect recommended lectures from recent quiz attempts (deduplicated)
+    const recLectureMap = new Map<string, any>();
+    for (const q of quizAttempts.slice(0, 8) as any[]) {
+      for (const lec of q.recommendedLectures || []) {
+        if (lec?.youtubeUrl && !recLectureMap.has(lec.youtubeUrl)) {
+          recLectureMap.set(lec.youtubeUrl, {
+            ...lec,
+            subject: q.subject,
+            chapter: q.chapter,
+          });
+        }
+      }
+    }
 
     return {
       user: req.user,
@@ -120,11 +173,13 @@ export class DashboardController {
         personalizedPapersCount: personalizedPapers.length,
         overallProgress,
       },
-      recentQuizzes: quizAttempts.slice(0, 4),
+      recentQuizzes: quizAttempts.slice(0, 6),
       recentLectures: lectureProgress.slice(0, 4),
       recentAnalyses: paperAnalyses.slice(0, 3),
-      weakTopics: weakTopics.slice(0, 5),
-      strongTopics: strongTopics.slice(0, 5),
+      weakTopics: weakTopics.slice(0, 6),
+      strongTopics: strongTopics.slice(0, 6),
+      chapterPerformance: chapterPerformance.slice(0, 8),
+      recommendedLectures: Array.from(recLectureMap.values()).slice(0, 6),
       publishedPapers,
       personalizedPapers,
     };
