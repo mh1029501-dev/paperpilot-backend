@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { PDFDocument } from 'pdf-lib';
 import {
   Book,
   BookDocument,
@@ -97,7 +98,6 @@ export class TextbookQuizService {
       .trim();
   }
 
-  // Fuzzy word match to handle minor student spelling typos (e.g. "physocal" -> "physical")
   private isFuzzyWordMatch(a: string, b: string): boolean {
     if (!a || !b) return false;
     if (a === b || a.includes(b) || b.includes(a)) return true;
@@ -111,6 +111,58 @@ export class TextbookQuizService {
       if (mismatches > 2) return false;
     }
     return mismatches <= 2;
+  }
+
+  // Slice ONLY the exact PDF pages belonging to a chapter for Gemini Multimodal OCR & Reading
+  private async sliceChapterPdfBase64(
+    pdfUrl: string,
+    startPdfPage: number,
+    endPdfPage: number,
+  ): Promise<{
+    inlineData: { mimeType: string; base64Data: string };
+    actualStart: number;
+    actualEnd: number;
+  } | null> {
+    try {
+      const res = await fetch(pdfUrl);
+      if (!res.ok) return null;
+      const srcBytes = await res.arrayBuffer();
+      const srcDoc = await PDFDocument.load(srcBytes, {
+        ignoreEncryption: true,
+      });
+      const total = srcDoc.getPageCount();
+      if (total === 0) return null;
+
+      const startIdx = Math.max(0, Math.min(total - 1, startPdfPage - 1));
+      const endIdx = Math.max(startIdx, Math.min(total - 1, endPdfPage - 1));
+      const cappedEndIdx = Math.min(endIdx, startIdx + 34);
+
+      const indices: number[] = [];
+      for (let i = startIdx; i <= cappedEndIdx; i++) {
+        indices.push(i);
+      }
+
+      const outDoc = await PDFDocument.create();
+      const copiedPages = await outDoc.copyPages(srcDoc, indices);
+      copiedPages.forEach((p) => outDoc.addPage(p));
+      const outBytes = await outDoc.save();
+
+      // Stay comfortably within Gemini inline PDF size limits (18 MB)
+      if (outBytes.length > 18 * 1024 * 1024) {
+        return null;
+      }
+
+      return {
+        inlineData: {
+          mimeType: 'application/pdf',
+          base64Data: Buffer.from(outBytes).toString('base64'),
+        },
+        actualStart: startIdx + 1,
+        actualEnd: cappedEndIdx + 1,
+      };
+    } catch {
+      return null;
+    }
   }
 
   private extractPrintedPageNumber(pageText: string): number | null {
@@ -255,19 +307,19 @@ export class TextbookQuizService {
     const digestText = digestLines.join('\n').slice(0, 75000);
 
     const systemInstruction = `You are a precision Pakistani Textbook Structure & Page-Range Detector for PaperPilot AI.
-Your job is to inspect the actual page-by-page excerpts of an uploaded textbook PDF and identify EVERY real chapter with its EXACT starting and ending PDF page numbers (1-indexed).
+Your job is to inspect the uploaded textbook PDF and identify EVERY real chapter with its EXACT starting and ending PDF page numbers (1-indexed).
 STRICT RULES:
-- Use ONLY the actual textbook pages provided below (do NOT invent chapters from memory if they don't exist in the PDF).
-- Distinguish between the Table of Contents (usually in the first 1-10 PDF pages) and the ACTUAL chapter body start page!
-- Each chapter's endPdfPage must be right before the next chapter's startPdfPage (and the last chapter ends at the last body page or totalPages).
-- Do NOT include Table of Contents, Preface, Glossary, or Answer Key as a chapter unless it is genuinely part of a chapter.
-- Also provide printedStartPage and printedEndPage (if printed numbers differ from PDF page numbers due to front matter).
+- Use ONLY the actual textbook pages provided (do NOT invent chapters).
+- Distinguish between the Table of Contents (front matter) and the ACTUAL chapter body start page!
+- Each chapter's endPdfPage must be right before the next chapter's startPdfPage.
+- Do NOT include Table of Contents, Preface, Glossary, or Answer Key as a chapter.
+- Also provide printedStartPage and printedEndPage.
 - Return STRICT JSON only.`;
 
     const prompt = `Textbook: "${bookTitle}" (${className} ${subjectName})
 Total PDF Pages: ${totalPages}
 
---- PAGE-BY-PAGE DIGEST OF UPLOADED PDF ---
+--- PAGE-BY-PAGE DIGEST ---
 ${digestText}
 --- END DIGEST ---
 
@@ -278,9 +330,9 @@ Return STRICT JSON:
       "number": 1,
       "title": "Exact chapter title from the uploaded textbook",
       "startPdfPage": 5,
-      "endPdfPage": 20,
+      "endPdfPage": 26,
       "printedStartPage": 1,
-      "printedEndPage": 16
+      "printedEndPage": 22
     }
   ]
 }`;
@@ -296,6 +348,10 @@ Return STRICT JSON:
               mimeType: 'application/pdf',
               base64Data: buf.toString('base64'),
             };
+          } else {
+            // If full scanned book > 18MB, send first 12 pages (TOC + Ch 1 start) so Gemini can read the TOC visually
+            const tocSlice = await this.sliceChapterPdfBase64(pdfUrl, 1, 12);
+            if (tocSlice) inlinePdfData = tocSlice.inlineData;
           }
         }
       } catch {
@@ -522,6 +578,7 @@ Return STRICT JSON:
     }
   }
 
+  // Deep Chapter Extraction + Multimodal Vision OCR for Scanned PDFs + Embeddings
   async processChapterTopicsAndEmbeddings(
     bookId: string,
     chapterId: string,
@@ -560,10 +617,31 @@ Return STRICT JSON:
       .sort({ pdfPageNumber: 1 })
       .lean();
 
+    const totalTextLen = chapterPages.reduce(
+      (sum, p: any) => sum + (p.text || '').trim().length,
+      0,
+    );
+    const needsVisualOcr =
+      totalTextLen < Math.max(600, chapterPages.length * 90);
+
+    let chapterPdfSlice: {
+      inlineData: { mimeType: string; base64Data: string };
+      actualStart: number;
+      actualEnd: number;
+    } | null = null;
+
+    if (needsVisualOcr && b.pdfUrl) {
+      chapterPdfSlice = await this.sliceChapterPdfBase64(
+        b.pdfUrl,
+        startPage,
+        endPage,
+      );
+    }
+
     const pageBlocks = chapterPages
       .map(
         (p: any) =>
-          `=== PDF_PAGE ${p.pdfPageNumber} (Printed ${p.printedPageNumber ?? p.pdfPageNumber}) ===\n${p.text || '[Image/Diagram Page]'}`,
+          `=== PDF_PAGE ${p.pdfPageNumber} (Printed ${p.printedPageNumber ?? p.pdfPageNumber}) ===\n${p.text || '[SCANNED PAGE — READ VISUALLY FROM ATTACHED CHAPTER PDF]'}`,
       )
       .join('\n\n');
 
@@ -572,55 +650,53 @@ Return STRICT JSON:
       46000,
     );
 
-    const systemInstruction = `You are an expert Pakistani Textbook Topic & Content Extractor for PaperPilot AI (${className} ${subjectName}).
-CRITICAL MANDATE:
-- Break this chapter into EVERY SINGLE numbered section / major heading that appears in the textbook pages (for example: "${chapter.number}.1 ...", "${chapter.number}.2 ...", "${chapter.number}.3 ...", "${chapter.number}.4 ...", etc., PLUS a final "Chapter ${chapter.number} Exercises & Numericals" topic).
-- NEVER collapse the entire chapter into 1 single topic! A real textbook chapter has 5 to 14 distinct topics.
-- For EVERY topic, capture its exact startPdfPage and endPdfPage within [${startPage}, ${endPage}], original textbook concepts, exact definitions, formulas/equations, solved examples, numerical problems, diagrams/tables, and exercises.
-- Use ONLY the actual textbook pages provided below — do NOT invent content outside the provided pages.
+    const systemInstruction = `You are an expert Pakistani Textbook Vision OCR & Curriculum Extractor for PaperPilot AI (${className} ${subjectName}).
+${
+  chapterPdfSlice
+    ? `IMPORTANT: The attached PDF contains the EXACT scanned original pages of Chapter ${chapter.number} (from original book PDF page ${chapterPdfSlice.actualStart} to ${chapterPdfSlice.actualEnd}).
+Note that page 1 of the attached PDF slice corresponds to original PDF page ${chapterPdfSlice.actualStart}, page 2 corresponds to original PDF page ${chapterPdfSlice.actualStart + 1}, etc.
+Visually read EVERY scanned page, heading, definition, formula, diagram, table, worked example, numerical, and exercise question directly from the attached PDF!`
+    : 'Read every provided textbook page thoroughly.'
+}
+CRITICAL MANDATES:
+- Break this chapter into EVERY SINGLE major heading / topic that actually appears in the chapter (aim for 6 to 14 distinct topics PLUS an "Exercises & Numericals" topic at the end).
+- NEVER collapse the whole chapter into 1 single topic!
+- Use clean, natural topic titles (e.g., "Physical and Non-Physical Quantities", "Base and Derived Physical Quantities", "International System of Units", "Scientific Notation", "Measuring Instruments", etc. — without requiring students to memorize section numbers).
+- For every topic, extract rich original textbook content, exact definitions, formulas/equations, solved examples, numericals, diagrams/tables, and exercises with accurate original PDF page numbers in [${startPage}, ${endPage}].
 - Return STRICT JSON only.`;
 
     const prompt = `Textbook: "${b.title}" (${className} ${subjectName})
 Chapter ${chapter.number}: ${chapter.title}
-PDF Page Range: ${startPage} to ${endPage}
+Original PDF Page Range: ${startPage} to ${endPage}
 
---- ACTUAL TEXTBOOK CHAPTER PAGES ---
-${chapterTextForAi}
---- END OF CHAPTER PAGES ---
+${
+  chapterPdfSlice
+    ? 'Visually read the attached scanned Chapter PDF pages carefully (page 1 of attachment = original PDF page ' +
+      chapterPdfSlice.actualStart +
+      ').'
+    : `--- ACTUAL TEXTBOOK CHAPTER PAGES ---\n${chapterTextForAi}\n--- END OF CHAPTER PAGES ---`
+}
 
-Extract EVERY individual numbered section/heading in Chapter ${chapter.number} as a SEPARATE object in the "topics" array (aim for 6 to 14 distinct topics covering every page from ${startPage} to ${endPage}):
+Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
 {
   "overview": "2-3 sentence summary grounded strictly in this chapter",
   "topics": [
     {
-      "topicName": "${chapter.number}.1 Exact First Section Heading From Book",
+      "topicName": "Clean Exact Topic Title (e.g. Physical and Non-Physical Quantities)",
       "subtopics": ["Subheading A", "Subheading B"],
       "startPdfPage": ${startPage},
-      "endPdfPage": ${Math.min(endPage, startPage + 1)},
-      "content": "Concise textbook concepts & original wording for this specific topic (100-220 words)",
+      "endPdfPage": ${Math.min(endPage, startPage + 2)},
+      "content": "Detailed textbook concepts, facts, and original wording from these pages (150-300 words)",
       "definitions": [
         { "term": "Exact term", "definition": "Exact textbook definition", "pdfPage": ${startPage} }
       ],
       "formulas": [
-        { "name": "Formula name", "formula": "Exact equation & SI unit", "pdfPage": ${startPage} }
+        { "name": "Formula name", "formula": "Exact formula/equation & units", "pdfPage": ${startPage} }
       ],
-      "examples": ["Worked example summary"],
-      "numericals": ["Numerical problem from this topic"],
-      "exercises": ["Exercise question related to this topic"],
-      "diagramsAndTables": ["Diagram or table shown on these pages"]
-    },
-    {
-      "topicName": "${chapter.number}.2 Exact Second Section Heading From Book",
-      "subtopics": ["Subheading"],
-      "startPdfPage": ${Math.min(endPage, startPage + 2)},
-      "endPdfPage": ${Math.min(endPage, startPage + 3)},
-      "content": "Textbook explanation for section ${chapter.number}.2...",
-      "definitions": [],
-      "formulas": [],
-      "examples": [],
-      "numericals": [],
-      "exercises": [],
-      "diagramsAndTables": []
+      "examples": ["Worked example from these pages"],
+      "numericals": ["Numerical problem from these pages"],
+      "exercises": ["Exercise MCQ / Short / Long question from these pages"],
+      "diagramsAndTables": ["Important diagram, instrument, or table on these pages"]
     }
   ]
 }`;
@@ -628,6 +704,7 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
     const aiExtracted = await this.gemini.generate({
       prompt,
       systemInstruction,
+      inlineData: chapterPdfSlice ? chapterPdfSlice.inlineData : null,
       expectJson: true,
       role: 'primary',
     });
@@ -646,7 +723,10 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
     const createdTopics: any[] = [];
     for (let idx = 0; idx < rawTopics.length; idx++) {
       const t = rawTopics[idx];
-      const topicName = String(t?.topicName || `Topic ${idx + 1}`).trim();
+      // Strip leading numbering like "1.1 " so topic names are clean & natural
+      const topicName = String(t?.topicName || `Topic ${idx + 1}`)
+        .replace(/^\d+(\.\d+)*\s*[:.\-)]?\s*/, '')
+        .trim();
       const tStart = Math.max(
         startPage,
         Math.min(endPage, Number(t?.startPdfPage) || startPage),
@@ -727,6 +807,34 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
       createdTopics.push(doc);
     }
 
+    // Also store OCR'd topic text back onto chapter.rawText & scanned TextbookPage docs so future quiz calls are super fast!
+    if (needsVisualOcr && createdTopics.length > 0) {
+      const synthesizedOcrText = createdTopics
+        .map(
+          (t) =>
+            `[PDF Pages ${t.startPdfPage}–${t.endPdfPage}] ${t.topicName}\n${t.content}\n${(t.definitions || []).map((d: any) => `${d.term}: ${d.definition}`).join('\n')}\n${(t.formulas || []).map((f: any) => `${f.name}: ${f.formula}`).join('\n')}`,
+        )
+        .join('\n\n')
+        .slice(0, 80000);
+      chapter.rawText = synthesizedOcrText;
+
+      for (const t of createdTopics) {
+        await this.pageModel.updateMany(
+          {
+            bookId: b._id,
+            pdfPageNumber: { $gte: t.startPdfPage, $lte: t.endPdfPage },
+            isScanned: true,
+          },
+          {
+            $set: {
+              ocrCompleted: true,
+              text: `${t.topicName}\n${t.content}`.slice(0, 8000),
+            },
+          },
+        );
+      }
+    }
+
     chapter.overview =
       typeof aiExtracted?.overview === 'string' && aiExtracted.overview.trim()
         ? aiExtracted.overview.trim()
@@ -768,6 +876,7 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
 
     return {
       ok: true,
+      ocrUsed: Boolean(chapterPdfSlice),
       chapterId: chapter._id.toString(),
       chapterNumber: chapter.number,
       chapterTitle: chapter.title,
@@ -1110,7 +1219,7 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
 
     const b: any = book;
     const ch: any = chapter;
-    const chapterReady = topics.length > 0;
+    const chapterReady = topics.length > 0 || (ch.startPdfPage || 0) > 0;
 
     return {
       book: {
@@ -1178,6 +1287,9 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
     return { pdfUrl: book.pdfUrl, title: book.title || 'textbook.pdf' };
   }
 
+  // ============================================================================
+  // RAG + MULTIMODAL SCANNED-PDF QUIZ GENERATOR (NO NUMBERING REQUIRED!)
+  // ============================================================================
   async generateTextbookQuiz(
     userId: string,
     body: {
@@ -1229,12 +1341,8 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
     const b: any = book;
     const ch: any = chapter;
 
-    // Unlock chapter as soon as its topics are extracted (don't block Ch 1 if Ch 9 is still pending!)
-    if (allChapterTopics.length === 0) {
-      throw new BadRequestException(
-        `Chapter ${ch.number}: ${ch.title} has not finished topic extraction yet. Please run "Re-extract Topics" or "Process with AI" in Admin Panel → Books.`,
-      );
-    }
+    const minPage = Math.max(1, Number(ch.startPdfPage) || 1);
+    const maxPage = Math.max(minPage, Number(ch.endPdfPage) || minPage);
 
     const className = b.classId?.name || 'Class 9';
     const subjectName = b.subjectId?.name || 'Physics';
@@ -1253,8 +1361,8 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
       ? body.selectedTopicIds.map(String)
       : [];
 
+    // 1. Gather explicitly selected topics
     let matchedTopics: any[] = [];
-
     if (body.selectAllTopics) {
       matchedTopics = [...allChapterTopics];
     } else if (selectedIds.length > 0) {
@@ -1263,85 +1371,57 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
       );
     }
 
+    // 2. Match custom prompt against extracted topics (no numbering required, typo-tolerant!)
     let promptMatchedTopics: any[] = [];
-    if (customPrompt) {
+    if (customPrompt && allChapterTopics.length > 0) {
       const promptNorm = this.normalizeText(customPrompt);
       const promptWords = promptNorm.split(' ').filter((w) => w.length >= 4);
-      const asksAllTopics =
-        /\b(all topics|complete chapter|whole chapter|full chapter|entire chapter|exercises|exercise|numerical|numericals|formulas|definitions)\b/i.test(
-          customPrompt,
+
+      for (const t of allChapterTopics as any[]) {
+        const combinedTopicText = this.normalizeText(
+          `${t.topicName} ${(t.subtopics || []).join(' ')} ${(t.content || '').slice(0, 500)}`,
+        );
+        const topicWords = combinedTopicText
+          .split(' ')
+          .filter((w) => w.length >= 4);
+
+        const fuzzyHits = topicWords.filter((tw) =>
+          promptWords.some((pw) => this.isFuzzyWordMatch(tw, pw)),
         );
 
-      if (asksAllTopics) {
-        promptMatchedTopics = [...allChapterTopics];
-      } else {
-        for (const t of allChapterTopics as any[]) {
-          const combinedTopicText = this.normalizeText(
-            `${t.topicName} ${(t.subtopics || []).join(' ')}`,
-          );
-          const topicWords = combinedTopicText
-            .split(' ')
-            .filter((w) => w.length >= 4);
-
-          const fuzzyHits = topicWords.filter((tw) =>
-            promptWords.some((pw) => this.isFuzzyWordMatch(tw, pw)),
-          );
-          const ratio =
-            topicWords.length > 0 ? fuzzyHits.length / topicWords.length : 0;
-
-          if (
-            fuzzyHits.length >= 2 ||
-            ratio >= 0.4 ||
-            (combinedTopicText.length >= 4 &&
-              promptNorm.includes(this.normalizeText(t.topicName)))
-          ) {
-            promptMatchedTopics.push(t);
-          }
+        if (fuzzyHits.length >= 2) {
+          promptMatchedTopics.push(t);
         }
+      }
 
-        const topicsWithVectors = allChapterTopics.filter(
-          (t: any) => Array.isArray(t.embedding) && t.embedding.length > 0,
-        );
+      // Semantic embedding retrieval via gemini-embedding-2
+      const topicsWithVectors = allChapterTopics.filter(
+        (t: any) => Array.isArray(t.embedding) && t.embedding.length > 0,
+      );
+      if (topicsWithVectors.length > 0) {
+        try {
+          const queryVec = await this.gemini.embedText(customPrompt);
+          if (queryVec.length > 0) {
+            const scored = topicsWithVectors
+              .map((t: any) => ({
+                topic: t,
+                score: this.cosineSimilarity(queryVec, t.embedding),
+              }))
+              .sort((a, b) => b.score - a.score);
 
-        if (topicsWithVectors.length > 0) {
-          try {
-            const queryVec = await this.gemini.embedText(customPrompt);
-            if (queryVec.length > 0) {
-              const scored = topicsWithVectors
-                .map((t: any) => ({
-                  topic: t,
-                  score: this.cosineSimilarity(queryVec, t.embedding),
-                }))
-                .sort((a, b) => b.score - a.score);
-
-              for (const s of scored) {
-                if (
-                  s.score >= 0.5 &&
-                  !promptMatchedTopics.some(
-                    (m) => m._id.toString() === s.topic._id.toString(),
-                  )
-                ) {
-                  promptMatchedTopics.push(s.topic);
-                }
+            for (const s of scored) {
+              if (
+                s.score >= 0.48 &&
+                !promptMatchedTopics.some(
+                  (m) => m._id.toString() === s.topic._id.toString(),
+                )
+              ) {
+                promptMatchedTopics.push(s.topic);
               }
             }
-          } catch {
-            // Fall back to fuzzy lexical matching
           }
-        }
-
-        if (promptMatchedTopics.length === 0 && matchedTopics.length === 0) {
-          return {
-            ok: false,
-            topicNotFound: true,
-            message: `The topic you asked for ("${customPrompt}") was not found in Chapter ${ch.number}: ${ch.title}. Please choose from the actual topics available in this chapter:`,
-            suggestedTopics: allChapterTopics.map((t: any) => ({
-              id: t._id.toString(),
-              topicName: t.topicName,
-              startPdfPage: t.startPdfPage,
-              endPdfPage: t.endPdfPage,
-            })),
-          };
+        } catch {
+          // ignore embedding network glitch
         }
       }
     }
@@ -1351,20 +1431,25 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
       mergedMap.set(t._id.toString(), t);
     }
     let finalTopics = Array.from(mergedMap.values());
-
     if (finalTopics.length === 0) {
       finalTopics = [...allChapterTopics];
     }
 
+    // 3. Retrieve original TextbookPage texts for the chapter
     const targetPageNums = new Set<number>();
-    for (const t of finalTopics) {
-      const s = Math.max(
-        ch.startPdfPage || 1,
-        t.startPdfPage || ch.startPdfPage || 1,
-      );
-      const e = Math.min(ch.endPdfPage || s, t.endPdfPage || s);
-      for (let p = s; p <= e; p++) {
+    if (customPrompt) {
+      // Include ALL chapter pages when custom prompt is used so any subtopic without numbering is found!
+      for (let p = minPage; p <= maxPage; p++) {
         targetPageNums.add(p);
+      }
+    } else {
+      for (const t of finalTopics) {
+        const s = Math.max(minPage, t.startPdfPage || minPage);
+        const e = Math.min(maxPage, t.endPdfPage || s);
+        for (let p = s; p <= e; p++) targetPageNums.add(p);
+      }
+      if (targetPageNums.size === 0) {
+        for (let p = minPage; p <= maxPage; p++) targetPageNums.add(p);
       }
     }
 
@@ -1377,6 +1462,32 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
       })
       .sort({ pdfPageNumber: 1 })
       .lean();
+
+    const extractedTextLen =
+      retrievedPages.reduce(
+        (sum, p: any) => sum + (p.text || '').trim().length,
+        0,
+      ) +
+      finalTopics.reduce(
+        (sum, t: any) => sum + (t.content || '').trim().length,
+        0,
+      );
+
+    // CRITICAL FOR SCANNED PDFs (like PCTB Physics 9):
+    // If extracted text is sparse/blank, slice the ACTUAL chapter PDF pages and pass directly to Gemini Multimodal!
+    let chapterPdfSlice: {
+      inlineData: { mimeType: string; base64Data: string };
+      actualStart: number;
+      actualEnd: number;
+    } | null = null;
+
+    if (extractedTextLen < 800 && b.pdfUrl) {
+      chapterPdfSlice = await this.sliceChapterPdfBase64(
+        b.pdfUrl,
+        minPage,
+        maxPage,
+      );
+    }
 
     const previousQuestionTexts: string[] = [];
     for (const att of recentAttempts as any[]) {
@@ -1392,7 +1503,7 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
         const lines = [
           `### TOPIC: ${t.topicName} (PDF Pages ${t.startPdfPage}–${t.endPdfPage})`,
           t.subtopics?.length ? `Subtopics: ${t.subtopics.join(', ')}` : '',
-          `Textbook Content: ${t.content}`,
+          t.content ? `Textbook Content: ${t.content}` : '',
           t.definitions?.length
             ? `Definitions:\n${t.definitions.map((d: any) => `- ${d.term}: ${d.definition} (p.${d.pdfPage || t.startPdfPage})`).join('\n')}`
             : '',
@@ -1417,6 +1528,7 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
       .join('\n\n');
 
     const rawPagesBlock = retrievedPages
+      .filter((p: any) => (p.text || '').trim().length > 0)
       .map((p: any) => `[ORIGINAL PDF PAGE ${p.pdfPageNumber}]\n${p.text}`)
       .join('\n\n')
       .slice(0, 26000);
@@ -1429,39 +1541,41 @@ Extract EVERY individual numbered section/heading in Chapter ${chapter.number} a
         : 'MEDIUM: Focus on conceptual understanding, application-based questions, standard formulas, worked examples, and moderate numerical problems from the textbook.';
 
     const systemInstruction = `You are PaperPilot AI's Textbook-Grounded Quiz Engine for Pakistani Board Students (${className} ${subjectName}).
+${
+  chapterPdfSlice
+    ? `IMPORTANT MULTIMODAL SOURCE: The attached PDF contains the ACTUAL original scanned textbook pages of Chapter ${ch.number}: ${ch.title} (original PDF pages ${chapterPdfSlice.actualStart} to ${chapterPdfSlice.actualEnd}, where page 1 of the attached PDF = original PDF page ${chapterPdfSlice.actualStart}). Read the attached textbook pages visually to find EVERY topic, heading, definition, formula, diagram, example, numerical, and exercise!`
+    : ''
+}
 ABSOLUTE RULES:
-1. Generate EVERY SINGLE question STRICTLY from the provided uploaded textbook content, definitions, formulas, examples, numericals, exercises, and original PDF pages below.
-2. NEVER invent facts or ask questions from outside Chapter ${ch.number}: ${ch.title}.
-3. Every question MUST use one of these EXACT topic names in its "topic" field: ${finalTopics.map((t: any) => `"${t.topicName}"`).join(', ')}.
-4. Every question MUST include an accurate integer "sourcePdfPage" within [${ch.startPdfPage || 1}, ${ch.endPdfPage || 1}] pointing to the real textbook page where the concept appears.
-5. Strictly honor the student's Custom AI Prompt (even if it has minor spelling typos like "physocal" -> "physical"). If the student asks for specific subtopics (e.g. "physical quantities and non-physical quantities"), numericals, formulas, definitions, or exercises, focus the questions specifically on that textbook section!
-6. Avoid repeating previously attempted questions.
-7. Every MCQ must have EXACTLY 4 distinct options, 1 unambiguous correct answer matching options[correctIndex], and a clear textbook-grounded explanation.
-8. Return STRICT JSON only.`;
+1. Generate EVERY SINGLE question STRICTLY from Chapter ${ch.number}: ${ch.title} in the provided uploaded textbook (${chapterPdfSlice ? 'attached original chapter PDF pages + ' : ''}extracted content).
+2. The student does NOT need to type section numbers (like 1.1 or 1.2) and may have minor spelling typos (like "physocal" instead of "physical"). Match their Custom AI Prompt intelligently to the exact matching topic/subheading inside this chapter!
+3. ONLY set "topicNotFound": true if the student explicitly asked for a topic that genuinely DOES NOT APPEAR ANYWHERE inside Chapter ${ch.number}: ${ch.title} (for example asking for "Thermodynamics" inside a "Physical Quantities" chapter). If you set "topicNotFound": true, list the actual topics present in Chapter ${ch.number} in "suggestedTopics".
+4. For every question, set "topic" to the clean, human-readable textbook topic name (without numbering, e.g., "Physical and Non-Physical Quantities") and set "sourcePdfPage" to the exact integer original PDF page number within [${minPage}, ${maxPage}].
+5. Avoid repeating previously attempted questions.
+6. Every MCQ must have EXACTLY 4 distinct options, 1 unambiguous correct answer matching options[correctIndex], and a short textbook-grounded explanation.
+7. Return STRICT JSON only.`;
 
     const prompt = `CONTEXT:
 - Class: ${className}
 - Subject: ${subjectName}
 - Textbook: ${b.title}
-- Chapter ${ch.number}: ${ch.title} (PDF Pages ${ch.startPdfPage}–${ch.endPdfPage})
-- Selected Topics: ${finalTopics.map((t: any) => t.topicName).join(', ')}
+- Chapter ${ch.number}: ${ch.title} (Original PDF Pages ${minPage}–${maxPage})
+- Selected Topics: ${finalTopics.map((t: any) => t.topicName).join(', ') || ch.title}
 - Student Custom Prompt: ${customPrompt || 'Generate a balanced textbook quiz covering the selected topics.'}
 - Difficulty: ${difficulty} (${difficultyRubric})
 - Exact Question Count Required: ${questionCount}
 
 ${previousQuestionTexts.length > 0 ? `DO NOT REPEAT THESE PREVIOUSLY ASKED QUESTIONS:\n- ${previousQuestionTexts.slice(0, 25).join('\n- ')}\n` : ''}
 
---- EXTRACTED TEXTBOOK TOPICS ---
-${structuredTopicsBlock.slice(0, 22000)}
-
---- ORIGINAL UPLOADED TEXTBOOK PAGES ---
-${rawPagesBlock}
---- END TEXTBOOK CONTEXT ---
+${structuredTopicsBlock ? `--- EXTRACTED TEXTBOOK TOPICS ---\n${structuredTopicsBlock.slice(0, 18000)}\n` : ''}
+${rawPagesBlock ? `--- EXTRACTED PAGE TEXT ---\n${rawPagesBlock}\n` : ''}
+${chapterPdfSlice ? '--- ATTACHED ORIGINAL SCANNED CHAPTER PDF: READ DIRECTLY FROM THE PDF PAGES ---' : ''}
 
 Return STRICT JSON:
 {
-  "insufficientMaterial": false,
-  "insufficientReason": "",
+  "topicNotFound": false,
+  "topicNotFoundMessage": "",
+  "suggestedTopics": [],
   "questions": [
     {
       "question": "Textbook-grounded question text",
@@ -1469,9 +1583,9 @@ Return STRICT JSON:
       "correctIndex": 0,
       "correctAnswer": "Exact matching text of the correct option",
       "explanation": "Short textbook explanation referencing exact concept/formula",
-      "topic": "Exact topic name from Selected Topics list",
+      "topic": "Clean topic name from this chapter (no numbering)",
       "chapter": "${ch.title}",
-      "sourcePdfPage": ${finalTopics[0]?.startPdfPage || ch.startPdfPage || 1},
+      "sourcePdfPage": ${minPage},
       "difficulty": "${difficulty}"
     }
   ]
@@ -1485,27 +1599,43 @@ Return STRICT JSON:
     const generated = await this.gemini.generate({
       prompt,
       systemInstruction,
+      inlineData: chapterPdfSlice ? chapterPdfSlice.inlineData : null,
       expectJson: true,
       role: aiRole,
     });
 
-    if (generated?.insufficientMaterial) {
+    if (generated?.topicNotFound) {
+      const suggested =
+        allChapterTopics.length > 1
+          ? allChapterTopics.map((t: any) => ({
+              id: t._id.toString(),
+              topicName: t.topicName,
+              startPdfPage: t.startPdfPage,
+              endPdfPage: t.endPdfPage,
+            }))
+          : (Array.isArray(generated?.suggestedTopics)
+              ? generated.suggestedTopics
+              : []
+            ).map((name: any, idx: number) => ({
+              id: `sug-${idx}`,
+              topicName: String(name),
+              startPdfPage: minPage,
+              endPdfPage: maxPage,
+            }));
+
       return {
         ok: false,
-        insufficientMaterial: true,
+        topicNotFound: true,
         message:
-          generated?.insufficientReason ||
-          'Not enough matching textbook material was found in the selected chapter for this specific request.',
+          generated?.topicNotFoundMessage ||
+          `The requested topic ("${customPrompt}") was not found in Chapter ${ch.number}: ${ch.title}. Please choose from the actual topics in this chapter:`,
+        suggestedTopics: suggested,
       };
     }
 
     const rawQuestions = Array.isArray(generated?.questions)
       ? generated.questions
       : [];
-
-    const allowedTopicNames = finalTopics.map((t: any) => t.topicName);
-    const minPage = Number(ch.startPdfPage) || 1;
-    const maxPage = Number(ch.endPdfPage) || minPage;
 
     const validatedQuestions = rawQuestions
       .map((q: any, idx: number) => {
@@ -1533,20 +1663,12 @@ Return STRICT JSON:
         }
 
         const exactCorrectAnswer = options[correctIndex];
-
-        const rawTopic = String(q?.topic || '').trim();
-        const exactTopic =
-          allowedTopicNames.find(
-            (t) => t.toLowerCase() === rawTopic.toLowerCase(),
-          ) ||
-          allowedTopicNames.find((t) =>
-            t.toLowerCase().includes(rawTopic.toLowerCase()),
-          ) ||
-          allowedTopicNames[idx % allowedTopicNames.length];
-
-        const matchedTopicObj = finalTopics.find(
-          (t: any) => t.topicName === exactTopic,
-        );
+        const cleanTopic =
+          String(q?.topic || '')
+            .replace(/^\d+(\.\d+)*\s*[:.\-)]?\s*/, '')
+            .trim() ||
+          finalTopics[idx % Math.max(1, finalTopics.length)]?.topicName ||
+          ch.title;
 
         let srcPage = Number(q?.sourcePdfPage);
         if (
@@ -1554,7 +1676,7 @@ Return STRICT JSON:
           srcPage < minPage ||
           srcPage > maxPage
         ) {
-          srcPage = matchedTopicObj?.startPdfPage || minPage;
+          srcPage = minPage;
         }
 
         return {
@@ -1566,7 +1688,7 @@ Return STRICT JSON:
           explanation:
             String(q?.explanation || '').trim() ||
             `Grounded in ${ch.title} (PDF Page ${srcPage}).`,
-          topic: exactTopic,
+          topic: cleanTopic,
           chapter: ch.title,
           sourcePdfPage: srcPage,
           difficulty,
@@ -1593,7 +1715,9 @@ Return STRICT JSON:
         chapter: ch.title,
         startPdfPage: minPage,
         endPdfPage: maxPage,
-        selectedTopics: allowedTopicNames,
+        selectedTopics: Array.from(
+          new Set(validatedQuestions.map((q: any) => q.topic)),
+        ),
         customPrompt,
         difficulty,
         totalQuestions: validatedQuestions.length,
