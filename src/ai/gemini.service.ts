@@ -1,7 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-
-export type GeminiModelRole = 'primary' | 'reasoning' | 'extraction';
 
 export interface ChapterAiAnalysisResult {
   overview: string;
@@ -19,86 +17,280 @@ export interface ChapterAiAnalysisResult {
   examPrepMaterial: string;
 }
 
+export type GeminiModelRole = 'primary' | 'reasoning' | 'extraction';
+
+export interface GenerateOptions {
+  prompt: string;
+  systemInstruction?: string;
+  inlineData?: { mimeType: string; base64Data: string } | null;
+  expectJson?: boolean;
+  model?: string;
+  modelRole?: GeminiModelRole;
+  role?: GeminiModelRole;
+  temperature?: number;
+  maxOutputTokens?: number;
+}
+
 @Injectable()
 export class GeminiService {
+  private readonly logger = new Logger(GeminiService.name);
+
+  // Cache models that return free-tier limit: 0 / 403 / 404 so we skip them instantly
+  private readonly unavailableModels = new Map<string, number>();
+  private readonly ZERO_QUOTA_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours
+  private readonly SHORT_COOLDOWN_MS = 60 * 1000; // 1 minute for transient RPM limit
+
   constructor(private config: ConfigService) {}
 
+  get primaryModel(): string {
+    return (
+      this.config.get<string>('GEMINI_PRIMARY_MODEL')?.trim() ||
+      'gemini-4-hydrogen'
+    );
+  }
+
+  get reasoningModel(): string {
+    return (
+      this.config.get<string>('GEMINI_REASONING_MODEL')?.trim() ||
+      'gemini-4-neon'
+    );
+  }
+
+  get extractionModel(): string {
+    return (
+      this.config.get<string>('GEMINI_EXTRACTION_MODEL')?.trim() ||
+      'gemini-3.5-flash-lite'
+    );
+  }
+
+  get embeddingModel(): string {
+    return (
+      this.config.get<string>('GEMINI_EMBEDDING_MODEL')?.trim() ||
+      'gemini-embedding-2'
+    );
+  }
+
+  getPrimaryModel(): string {
+    return this.primaryModel;
+  }
+
+  getReasoningModel(): string {
+    return this.reasoningModel;
+  }
+
+  getExtractionModel(): string {
+    return this.extractionModel;
+  }
+
+  getEmbeddingModel(): string {
+    return this.embeddingModel;
+  }
+
   getModelConfig() {
-    const primary =
-      this.config.get<string>('GEMINI_PRIMARY_MODEL') ||
-      this.config.get<string>('GEMINI_MODEL') ||
-      'gemini-4-hydrogen';
-    const reasoning =
-      this.config.get<string>('GEMINI_REASONING_MODEL') || 'gemini-4-neon';
-    const extraction =
-      this.config.get<string>('GEMINI_EXTRACTION_MODEL') ||
-      'gemini-3.5-flash-lite';
-    const embedding =
-      this.config.get<string>('GEMINI_EMBEDDING_MODEL') || 'gemini-embedding-2';
-
-    return { primary, reasoning, extraction, embedding };
+    return {
+      primaryModel: this.primaryModel,
+      reasoningModel: this.reasoningModel,
+      extractionModel: this.extractionModel,
+      embeddingModel: this.embeddingModel,
+    };
   }
 
-  private resolveModel(role: GeminiModelRole = 'primary', explicitModel?: string): string {
-    if (explicitModel && explicitModel.trim()) return explicitModel.trim();
-    const cfg = this.getModelConfig();
-    if (role === 'reasoning') return cfg.reasoning;
-    if (role === 'extraction') return cfg.extraction;
-    return cfg.primary;
+  private getApiKey(): string {
+    const apiKey = this.config.get<string>('GEMINI_API_KEY')?.trim();
+    if (!apiKey) {
+      throw new Error('GEMINI_API_KEY is missing in backend environment.');
+    }
+    return apiKey;
   }
 
-  private isGemini4Model(modelName: string): boolean {
-    return /^gemini-4-/i.test(modelName.trim());
+  private isModelTemporarilySkipped(model: string): boolean {
+    const until = this.unavailableModels.get(model);
+    if (!until) return false;
+    if (Date.now() >= until) {
+      this.unavailableModels.delete(model);
+      return false;
+    }
+    return true;
   }
 
-  private async callGenerateEndpoint({
-    apiKey,
-    model,
-    prompt,
-    systemInstruction,
-    inlineData,
-    expectJson,
-  }: {
+  private markModelUnavailable(model: string, durationMs: number, reason: string) {
+    this.unavailableModels.set(model, Date.now() + durationMs);
+    this.logger.warn(
+      `Skipping Gemini model [${model}] for ${Math.round(durationMs / 1000)}s (${reason})`,
+    );
+  }
+
+  private buildModelChain(
+    explicitModel?: string,
+    effectiveRole: GeminiModelRole = 'primary',
+  ): string[] {
+    const ordered: string[] = [];
+
+    const addUnique = (m?: string) => {
+      const clean = (m || '').trim();
+      if (clean && !ordered.includes(clean)) {
+        ordered.push(clean);
+      }
+    };
+
+    if (explicitModel) {
+      addUnique(explicitModel);
+    }
+
+    if (effectiveRole === 'reasoning') {
+      addUnique(this.reasoningModel);
+      addUnique(this.primaryModel);
+      addUnique(this.extractionModel);
+    } else if (effectiveRole === 'extraction') {
+      addUnique(this.extractionModel);
+      addUnique(this.primaryModel);
+    } else {
+      addUnique(this.primaryModel);
+      addUnique(this.extractionModel);
+    }
+
+    // Hard safety fallbacks (valid non-deprecated free-tier-capable models)
+    addUnique('gemini-4-hydrogen');
+    addUnique('gemini-3.5-flash-lite');
+
+    const available = ordered.filter((m) => !this.isModelTemporarilySkipped(m));
+    // Always keep at least the free-tier-safe models even if cooldowns overlap
+    return available.length > 0
+      ? available
+      : [this.primaryModel, this.extractionModel].filter(
+          (v, i, arr) => Boolean(v) && arr.indexOf(v) === i,
+        );
+  }
+
+  private isGemini4Model(model: string): boolean {
+    return /^gemini-4-/i.test(model.trim());
+  }
+
+  private isZeroQuotaError(status: number, errText: string): boolean {
+    if (status === 403 || status === 404) return true;
+    if (status === 429) {
+      const lower = errText.toLowerCase();
+      return (
+        lower.includes('limit: 0') ||
+        lower.includes('free_tier') && lower.includes('limit: 0') ||
+        lower.includes('not available on free tier')
+      );
+    }
+    return false;
+  }
+
+  private isFallbackableStatus(status: number): boolean {
+    return [403, 404, 429, 500, 502, 503, 504].includes(status);
+  }
+
+  private parseJsonSafely(rawText: string): any {
+    const cleaned = rawText
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```$/i, '')
+      .replace(/```json|```/gi, '')
+      .trim();
+
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const firstObj = cleaned.indexOf('{');
+      const lastObj = cleaned.lastIndexOf('}');
+      const firstArr = cleaned.indexOf('[');
+      const lastArr = cleaned.lastIndexOf(']');
+
+      const candidates: string[] = [];
+      if (firstObj !== -1 && lastObj > firstObj) {
+        candidates.push(cleaned.slice(firstObj, lastObj + 1));
+      }
+      if (firstArr !== -1 && lastArr > firstArr) {
+        candidates.push(cleaned.slice(firstArr, lastArr + 1));
+      }
+
+      // Try whichever bracket appeared earlier first
+      candidates.sort((a, b) => cleaned.indexOf(a) - cleaned.indexOf(b));
+
+      for (const candidate of candidates) {
+        try {
+          return JSON.parse(candidate);
+        } catch {
+          // continue trying
+        }
+      }
+
+      throw new Error('Failed to parse structured JSON response from Gemini AI.');
+    }
+  }
+
+  private async sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private async callGenerateEndpoint(params: {
     apiKey: string;
     model: string;
     prompt: string;
-    systemInstruction?: string;
-    inlineData?: { mimeType: string; base64Data: string } | null;
-    expectJson?: boolean;
-  }): Promise<any> {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    systemInstruction: string;
+    inlineData: { mimeType: string; base64Data: string } | null;
+    expectJson: boolean;
+    temperature: number;
+    maxOutputTokens?: number;
+  }): Promise<{ ok: boolean; status: number; text?: string; errText?: string }> {
+    const {
+      apiKey,
+      model,
+      prompt,
+      systemInstruction,
+      inlineData,
+      expectJson,
+      temperature,
+      maxOutputTokens,
+    } = params;
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model,
+    )}:generateContent`;
 
     const parts: any[] = [{ text: prompt }];
-    if (inlineData) {
+    if (inlineData?.base64Data) {
       parts.push({
         inlineData: {
-          mimeType: inlineData.mimeType,
+          mimeType: inlineData.mimeType || 'application/pdf',
           data: inlineData.base64Data,
         },
       });
     }
 
     const generationConfig: Record<string, any> = {};
-    if (!this.isGemini4Model(model)) {
-      generationConfig.temperature = 0.25;
+    // Gemini 4 models reject temperature/topP/topK — omit them cleanly
+    if (!this.isGemini4Model(model) && typeof temperature === 'number') {
+      generationConfig.temperature = temperature;
     }
     if (expectJson) {
       generationConfig.responseMimeType = 'application/json';
     }
-
-    const body: any = {
-      contents: [{ role: 'user', parts }],
-      ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
-    };
-
-    if (systemInstruction) {
-      body.systemInstruction = { parts: [{ text: systemInstruction }] };
+    if (typeof maxOutputTokens === 'number' && maxOutputTokens > 0) {
+      generationConfig.maxOutputTokens = maxOutputTokens;
     }
 
-    let lastStatus = 0;
-    let lastErrText = '';
+    const body: Record<string, any> = {
+      contents: [{ role: 'user', parts }],
+    };
 
-    for (let attempt = 0; attempt < 2; attempt++) {
+    if (Object.keys(generationConfig).length > 0) {
+      body.generationConfig = generationConfig;
+    }
+
+    if (systemInstruction && systemInstruction.trim()) {
+      body.systemInstruction = {
+        parts: [{ text: systemInstruction.trim() }],
+      };
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 50000);
+
+    try {
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -106,62 +298,38 @@ export class GeminiService {
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify(body),
+        signal: controller.signal,
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        if (!text) {
-          throw new Error('Empty response received from Gemini AI.');
-        }
-
-        if (expectJson) {
-          return this.parseJsonSafe(text);
-        }
-        return text;
+      if (!res.ok) {
+        const errText = await res.text();
+        return { ok: false, status: res.status, errText };
       }
 
-      lastStatus = res.status;
-      lastErrText = await res.text();
+      const data = await res.json();
+      const responseParts = data?.candidates?.[0]?.content?.parts || [];
+      const text = responseParts
+        .map((p: any) => (typeof p?.text === 'string' ? p.text : ''))
+        .join('')
+        .trim();
 
-      // Retry once on transient 503/500/429
-      if ((res.status === 503 || res.status === 500) && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 900));
-        continue;
+      if (!text) {
+        return {
+          ok: false,
+          status: 502,
+          errText: 'Empty response received from Gemini AI.',
+        };
       }
-      break;
-    }
 
-    const error: any = new Error(
-      `Gemini API Error (${lastStatus}) [${model}]: ${lastErrText}`,
-    );
-    error.statusCode = lastStatus;
-    throw error;
-  }
-
-  private parseJsonSafe(rawText: string): any {
-    const cleaned = String(rawText || '')
-      .replace(/```json/gi, '')
-      .replace(/```/g, '')
-      .trim();
-    try {
-      return JSON.parse(cleaned);
-    } catch {
-      const firstObj = cleaned.indexOf('{');
-      const lastObj = cleaned.lastIndexOf('}');
-      if (firstObj !== -1 && lastObj > firstObj) {
-        try {
-          return JSON.parse(cleaned.slice(firstObj, lastObj + 1));
-        } catch {
-          // fall through
-        }
-      }
-      const firstArr = cleaned.indexOf('[');
-      const lastArr = cleaned.lastIndexOf(']');
-      if (firstArr !== -1 && lastArr > firstArr) {
-        return JSON.parse(cleaned.slice(firstArr, lastArr + 1));
-      }
-      throw new Error('Failed to parse structured JSON response from Gemini AI.');
+      return { ok: true, status: 200, text };
+    } catch (err: any) {
+      const msg =
+        err?.name === 'AbortError'
+          ? 'Gemini API request timed out.'
+          : err?.message || 'Network error while calling Gemini API.';
+      return { ok: false, status: 504, errText: msg };
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -170,107 +338,163 @@ export class GeminiService {
     systemInstruction = '',
     inlineData = null,
     expectJson = false,
-    role = 'primary',
-    model: explicitModel,
-  }: {
-    prompt: string;
-    systemInstruction?: string;
-    inlineData?: { mimeType: string; base64Data: string } | null;
-    expectJson?: boolean;
-    role?: GeminiModelRole;
-    model?: string;
-  }) {
-    const apiKey = this.config.get<string>('GEMINI_API_KEY');
-    if (!apiKey) {
-      throw new Error(
-        'GEMINI_API_KEY is missing in backend environment variables (.env).',
-      );
-    }
+    model,
+    modelRole,
+    role,
+    temperature = 0.3,
+    maxOutputTokens,
+  }: GenerateOptions): Promise<any> {
+    const apiKey = this.getApiKey();
+    const effectiveRole: GeminiModelRole = modelRole || role || 'primary';
+    const modelChain = this.buildModelChain(model, effectiveRole);
 
-    const targetModel = this.resolveModel(role, explicitModel);
-    const cfg = this.getModelConfig();
+    let lastStatus = 500;
+    let lastErrorSummary = 'AI service is temporarily unavailable.';
 
-    try {
-      return await this.callGenerateEndpoint({
-        apiKey,
-        model: targetModel,
-        prompt,
-        systemInstruction,
-        inlineData,
-        expectJson,
-      });
-    } catch (err: any) {
-      // If optional reasoning model (e.g., gemini-4-neon) or unavailable model fails with 403/404/429,
-      // gracefully fallback to primary/extraction model instead of crashing
-      const status = err?.statusCode || 0;
-      const fallbackOrder = [cfg.primary, cfg.extraction].filter(
-        (m) => m && m !== targetModel,
-      );
+    for (const candidateModel of modelChain) {
+      // Allow up to 2 attempts on transient 5xx/RPM errors, but 0 retries on limit: 0
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await this.callGenerateEndpoint({
+          apiKey,
+          model: candidateModel,
+          prompt,
+          systemInstruction,
+          inlineData,
+          expectJson,
+          temperature,
+          maxOutputTokens,
+        });
 
-      if ((status === 403 || status === 404 || status === 429) && fallbackOrder.length > 0) {
-        for (const fallbackModel of fallbackOrder) {
-          try {
-            return await this.callGenerateEndpoint({
-              apiKey,
-              model: fallbackModel,
-              prompt,
-              systemInstruction,
-              inlineData,
-              expectJson,
-            });
-          } catch {
-            // Try next fallback
+        if (result.ok && result.text) {
+          if (expectJson) {
+            return this.parseJsonSafely(result.text);
           }
+          return result.text;
         }
+
+        const status = result.status || 500;
+        const errText = result.errText || 'Unknown Gemini error';
+        lastStatus = status;
+
+        // If paid-only / zero-quota / missing model -> immediately cache & move to next model
+        if (this.isZeroQuotaError(status, errText)) {
+          this.markModelUnavailable(
+            candidateModel,
+            this.ZERO_QUOTA_COOLDOWN_MS,
+            `HTTP ${status} quota/access unavailable`,
+          );
+          lastErrorSummary = `Model ${candidateModel} is unavailable on the current API tier.`;
+          break; // switch immediately to next model in chain
+        }
+
+        // If transient 429 RPM or 5xx -> retry once after short delay, then move to next model
+        if (this.isFallbackableStatus(status)) {
+          lastErrorSummary =
+            status === 429
+              ? 'AI rate limit reached temporarily. Retrying with fallback model.'
+              : `Gemini model ${candidateModel} returned HTTP ${status}.`;
+
+          if (attempt === 0) {
+            await this.sleep(1200);
+            continue;
+          }
+
+          if (status === 429) {
+            this.markModelUnavailable(
+              candidateModel,
+              this.SHORT_COOLDOWN_MS,
+              'temporary 429 RPM limit',
+            );
+          }
+          break; // move to next fallback model
+        }
+
+        // Non-fallbackable 400 error (e.g., invalid request payload)
+        this.logger.error(
+          `Gemini API Error (${status}) [${candidateModel}]: ${errText.slice(0, 400)}`,
+        );
+        if (status === 400 && errText.toLowerCase().includes('api key')) {
+          throw new Error(
+            'Gemini API key is invalid. Please check GEMINI_API_KEY in backend settings.',
+          );
+        }
+        throw new Error(
+          `AI request failed (${status}). Please try again with a shorter prompt or fewer questions.`,
+        );
       }
-      throw err;
     }
+
+    this.logger.error(
+      `All Gemini models in fallback chain [${modelChain.join(', ')}] failed. Last status: ${lastStatus}.`,
+    );
+
+    if (lastStatus === 429) {
+      throw new Error(
+        'AI quota is temporarily busy right now. Please wait 30–60 seconds and click Generate Classic AI Quiz again.',
+      );
+    }
+
+    throw new Error(
+      `AI service could not complete the request right now (${lastErrorSummary}). Please try again in a moment.`,
+    );
   }
 
   async embedText(text: string): Promise<number[]> {
-    const apiKey = this.config.get<string>('GEMINI_API_KEY');
-    if (!apiKey) {
-      throw new Error(
-        'GEMINI_API_KEY is missing in backend environment variables (.env).',
-      );
-    }
-
-    const cleanText = String(text || '').trim().slice(0, 8000);
+    const cleanText = (text || '').trim().slice(0, 8000);
     if (!cleanText) return [];
 
-    const { embedding: model } = this.getModelConfig();
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:embedContent`;
+    try {
+      const apiKey = this.getApiKey();
+      const model = this.embeddingModel;
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model,
+      )}:embedContent`;
 
-    const tryEmbed = async (withDim: boolean) => {
-      const payload: any = {
-        content: { parts: [{ text: cleanText }] },
-        ...(withDim ? { outputDimensionality: 768 } : {}),
-      };
-      return fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(payload),
-      });
-    };
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 20000);
 
-    let res = await tryEmbed(true);
-    if (!res.ok && res.status === 400) {
-      res = await tryEmbed(false);
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify({
+            model: `models/${model}`,
+            content: {
+              parts: [{ text: cleanText }],
+            },
+          }),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          const errText = await res.text();
+          this.logger.warn(
+            `Embedding API (${res.status}) [${model}]: ${errText.slice(0, 200)}`,
+          );
+          return [];
+        }
+
+        const data = await res.json();
+        const values = data?.embedding?.values;
+        return Array.isArray(values) ? values.map(Number) : [];
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    } catch (err: any) {
+      this.logger.warn(`Embedding skipped due to error: ${err?.message || err}`);
+      return [];
     }
+  }
 
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(
-        `Gemini Embedding Error (${res.status}) [${model}]: ${errText}`,
-      );
+  async embedBatch(texts: string[]): Promise<number[][]> {
+    const results: number[][] = [];
+    for (const t of texts) {
+      results.push(await this.embedText(t));
     }
-
-    const data = await res.json();
-    const values = data?.embedding?.values;
-    return Array.isArray(values) ? values.map((v: any) => Number(v) || 0) : [];
+    return results;
   }
 
   async analyzeBookChapter({
@@ -338,7 +562,7 @@ Requirements:
       prompt,
       systemInstruction,
       expectJson: true,
-      role: 'extraction',
+      modelRole: 'primary',
     });
 
     return {
