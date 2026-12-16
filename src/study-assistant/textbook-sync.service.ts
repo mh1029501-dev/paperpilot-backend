@@ -85,7 +85,10 @@ export class TextbookSyncService {
 
     cleanLabel(raw: string): string {
         return String(raw || '')
-            .replace(/^\s*(?:chapter|unit|lesson)?\s*\d+(?:\.\d+)*\s*[:.\-–—)]*\s*/i, '')
+            .replace(
+                /^\s*(?:chapter|unit|lesson)?\s*\d+(?:\.\d+)*\s*[:.\-–—)]*\s*/i,
+                '',
+            )
             .replace(/\s+/g, ' ')
             .trim();
     }
@@ -203,6 +206,35 @@ export class TextbookSyncService {
         return null;
     }
 
+    async getChapterPageTexts(
+        bookId: string,
+        startPdfPage: number,
+        endPdfPage: number,
+        maxChars = 14000,
+    ): Promise<string> {
+        try {
+            const bId = this.toObjectId(bookId, 'book');
+            const pages = await this.pageModel
+                .find({
+                    bookId: bId,
+                    pdfPageNumber: { $gte: startPdfPage, $lte: endPdfPage },
+                })
+                .sort({ pdfPageNumber: 1 })
+                .lean();
+
+            return pages
+                .filter((p: any) => String(p.text || '').trim().length > 20)
+                .map(
+                    (p: any) =>
+                        `[PDF Page ${p.pdfPageNumber}${p.printedPageNumber ? ` | Book p.${p.printedPageNumber}` : ''}]\n${String(p.text || '').trim()}`,
+                )
+                .join('\n\n')
+                .slice(0, maxChars);
+        } catch {
+            return '';
+        }
+    }
+
     async getPdfBuffer(bookId: string, pdfUrl: string): Promise<Buffer | null> {
         if (!pdfUrl) return null;
         const cached = this.pdfBufferCache.get(bookId);
@@ -237,7 +269,7 @@ export class TextbookSyncService {
         pdfUrl: string,
         startPage: number,
         endPage: number,
-        maxPages = 16,
+        maxPages = 14,
     ): Promise<{
         inlineData: { mimeType: string; base64Data: string };
         actualStart: number;
@@ -270,7 +302,7 @@ export class TextbookSyncService {
             };
 
             let outBytes = await buildSlice(safeStart, safeEnd);
-            while (outBytes.byteLength > 16 * 1024 * 1024 && safeEnd > safeStart) {
+            while (outBytes.byteLength > 14 * 1024 * 1024 && safeEnd > safeStart) {
                 safeEnd = Math.max(
                     safeStart,
                     safeStart + Math.floor((safeEnd - safeStart) / 2),
@@ -278,7 +310,7 @@ export class TextbookSyncService {
                 outBytes = await buildSlice(safeStart, safeEnd);
             }
 
-            if (outBytes.byteLength > 17 * 1024 * 1024) {
+            if (outBytes.byteLength > 16 * 1024 * 1024) {
                 return null;
             }
 
@@ -378,7 +410,7 @@ export class TextbookSyncService {
     }
 
     // =========================================================================
-    // 1. UNIFIED DYNAMIC CATALOG (CLASS 9–12, ONLY UPLOADED TEXTBOOKS)
+    // 1. UNIFIED DYNAMIC CATALOG (ONLY ACTUALLY UPLOADED PUBLISHED TEXTBOOKS)
     // =========================================================================
     async getUnifiedCatalog(
         userId?: string,
@@ -387,7 +419,10 @@ export class TextbookSyncService {
         const [books, boards, profile, chapterCounts, topicCounts, exerciseCounts] =
             await Promise.all([
                 this.bookModel
-                    .find({ isPublished: true })
+                    .find({
+                        isPublished: true,
+                        pdfUrl: { $exists: true, $nin: ['', null] },
+                    })
                     .populate('classId', 'name order subtitle')
                     .populate('subjectId', 'name description')
                     .populate('boardId', 'name shortName')
@@ -496,6 +531,7 @@ export class TextbookSyncService {
         }
 
         const classes = Array.from(classGroups.values())
+            .filter((c) => c.books.length > 0)
             .sort((a, b) => a.order - b.order)
             .map((c) => {
                 const subjectMap = new Map<string, any[]>();
@@ -523,10 +559,15 @@ export class TextbookSyncService {
                 };
             });
 
+        const profileClass = this.normalizeClassName(
+            (profile as any)?.className || '',
+        );
+        const hasProfileClass = classes.some((c) => c.className === profileClass);
+
         return {
-            defaultClassName: this.normalizeClassName(
-                (profile as any)?.className || classes[0]?.className || 'Class 9',
-            ),
+            defaultClassName: hasProfileClass
+                ? profileClass
+                : classes[0]?.className || 'Class 9',
             defaultBoardName: (profile as any)?.boardName || '',
             boards: boards.map((bd: any) => ({
                 id: bd._id.toString(),
@@ -678,7 +719,7 @@ export class TextbookSyncService {
     }
 
     // =========================================================================
-    // 3. REAL PDF TOC & CHAPTER SYNC (DETACHES STALE SEEDED CHAPTERS!)
+    // 3. REAL PDF TOC & CHAPTER SYNC (VISUAL TOC FIRST, ZERO HARDCODED SYLLABI)
     // =========================================================================
     async syncBookFromUploadedPdf(
         bookId: string,
@@ -745,41 +786,74 @@ export class TextbookSyncService {
                     totalPages,
                     processingStatus: 'DETECTING_CHAPTERS',
                     processingProgress: 30,
-                    processingMessage: `Extracted ${totalPages} pages. Visually verifying exact chapters and PDF page numbers...`,
+                    processingMessage: `Extracted ${totalPages} pages. Visually verifying exact Table of Contents & chapter boundaries...`,
                 } as any,
             });
 
-            const tocSlice = await this.slicePdfPagesBase64(
+            // Locate likely TOC pages via text scan, or default to PDF pages 1..12
+            let tocStart = 1;
+            let tocEnd = Math.min(12, totalPages);
+            const tocTextMatch = pages.find(
+                (p) =>
+                    p.pdfPageNumber <= 20 &&
+                    /\b(?:table\s+of\s+contents|contents|unit\s*1|chapter\s*1)\b/i.test(
+                        p.text || '',
+                    ) &&
+                    /(?:unit|chapter)\s*2/i.test(p.text || ''),
+            );
+            if (tocTextMatch) {
+                tocStart = Math.max(1, tocTextMatch.pdfPageNumber - 1);
+                tocEnd = Math.min(totalPages, tocTextMatch.pdfPageNumber + 8);
+            }
+
+            let tocSlice = await this.slicePdfPagesBase64(
                 bookId,
                 book.pdfUrl,
-                1,
-                Math.min(14, totalPages),
-                14,
+                tocStart,
+                tocEnd,
+                12,
             );
+
+            // If heavy images shrunk pages 1..12 down to only cover pages (e.g. 1..3), re-slice pages 3..10 so TOC is visible!
+            if (tocSlice && tocSlice.actualEnd < 5 && totalPages >= 8) {
+                const innerSlice = await this.slicePdfPagesBase64(
+                    bookId,
+                    book.pdfUrl,
+                    3,
+                    Math.min(10, totalPages),
+                    8,
+                );
+                if (innerSlice) {
+                    tocSlice = innerSlice;
+                }
+            }
 
             const digestLines = pages
                 .map((p) => {
-                    const limit = p.pdfPageNumber <= 14 ? 650 : 220;
+                    const limit = p.pdfPageNumber <= 18 ? 750 : 220;
                     const snippet = (p.text || '').replace(/\s+/g, ' ').slice(0, limit);
                     if (!snippet) {
                         return p.pdfPageNumber <= 14
-                            ? `[PDF_PAGE ${p.pdfPageNumber}] [IMAGE/SCANNED - SEE ATTACHED PDF]`
+                            ? `[PDF_PAGE ${p.pdfPageNumber}] [IMAGE/SCANNED - INSPECT ATTACHED PDF]`
                             : '';
                     }
                     return `[PDF_PAGE ${p.pdfPageNumber} | PRINTED ${p.printedPageNumber ?? '?'}] ${snippet}`;
                 })
                 .filter(Boolean)
                 .join('\n')
-                .slice(0, 48000);
+                .slice(0, 52000);
 
-            const systemInstruction = `You are a precision Pakistani Textbook Table-of-Contents & PDF Page-Boundary Extractor for PaperPilot AI.
-CRITICAL RULES:
-1. Read the ACTUAL Table of Contents and Chapter 1 opening page from the attached PDF pages (and text digest).
-2. NEVER output chapters from an older curriculum edition! Extract ONLY the exact chapters printed in THIS uploaded PDF (for example, if the uploaded Class 10 Computer Science book starts with "Computer Systems", "Computational Thinking", etc., output THOSE exact titles — NEVER old C-programming chapters).
-3. Calculate exact offset: pdfPageOffset = (actual 1-indexed PDF page where Chapter 1 BODY begins) - (printed page number of Chapter 1 in TOC).
-4. Return EVERY real chapter with exact 1-indexed startPdfPage, endPdfPage, printedStartPage, printedEndPage within [1, ${totalPages}].
-5. Exclude Table of Contents, Preface, Glossary, Index, and Answer Keys as chapters.
-6. Return STRICT JSON only.`;
+            const systemInstruction = `You are a STRICT visual Table-of-Contents & Chapter Boundary Extractor for PaperPilot AI.
+ABSOLUTE ANTI-HALLUCINATION RULES:
+1. Extract ONLY the EXACT chapters literally printed in the Table of Contents / Chapter headings of THIS SPECIFIC uploaded PDF file.
+2. NEVER guess or recall chapters from memory, old curriculum editions, or other classes/subjects!
+   - Example: Do NOT assume Class 10 Computer Science has "Introduction to Programming" unless the attached PDF literally prints "Introduction to Programming" in its Table of Contents!
+   - Do NOT mix Class 9 chapters into Class 10 or vice versa.
+3. Visually inspect every page of the attached PDF slice (${tocSlice ? `PDF pages ${tocSlice.actualStart}–${tocSlice.actualEnd}` : 'text digest'}) to read the real Table of Contents and locate where Chapter/Unit 1 body begins.
+4. Calculate exact offset: pdfPageOffset = (actual 1-indexed PDF page where Chapter 1 BODY starts) - (printed start page number of Chapter 1 in TOC).
+5. Return EVERY real chapter with exact 1-indexed startPdfPage, endPdfPage, printedStartPage, printedEndPage within [1, ${totalPages}].
+6. Exclude Cover, Preface, Table of Contents, Glossary, Index, and Bibliography from chapters.
+7. Return STRICT JSON only.`;
 
             const prompt = `Book Title: "${book.title}"
 Class: ${className}
@@ -787,7 +861,7 @@ Subject: ${subjectName}
 Total PDF Pages: ${totalPages}
 
 ${tocSlice
-                    ? `ATTACHED PDF SLICE: Exact PDF pages ${tocSlice.actualStart} to ${tocSlice.actualEnd} of this uploaded book (page 1 of attachment = PDF page 1). Visually read the Table of Contents and locate where Chapter 1 body actually starts!`
+                    ? `ATTACHED PDF SLICE: Exact PDF pages ${tocSlice.actualStart} to ${tocSlice.actualEnd} of THIS uploaded book (page 1 of attachment = original PDF page ${tocSlice.actualStart}). Read the REAL Table of Contents visually from these attached pages!`
                     : ''
                 }
 
@@ -795,11 +869,12 @@ ${digestLines ? `--- EXTRACTED TEXT DIGEST ---\n${digestLines}\n--- END DIGEST -
 
 Return STRICT JSON:
 {
+  "tocFoundOnPdfPage": 4,
   "pdfPageOffset": 4,
   "chapters": [
     {
       "number": 1,
-      "title": "Exact chapter title from this uploaded PDF",
+      "title": "EXACT verbatim chapter/unit title printed in THIS uploaded PDF",
       "printedStartPage": 1,
       "printedEndPage": 24,
       "startPdfPage": 5,
@@ -831,7 +906,7 @@ Return STRICT JSON:
                 .map((c: any, idx: number) => {
                     const num = Number(c?.number) || idx + 1;
                     const title = String(c?.title || `Chapter ${num}`)
-                        .replace(/^\s*(?:unit|chapter|lesson)\s*\d+\s*[:.\-–—]?\s*/i, '')
+                        .replace(/^\s*(?:unit|chapter|lesson)\s*\d+\s*[:.\-–—)]?\s*/i, '')
                         .replace(/\.{2,}\s*\d+\s*$/, '')
                         .trim();
 
@@ -1356,7 +1431,12 @@ Return STRICT JSON:
                 .filter(Boolean)
                 .join('\n');
 
-            const embedding = await this.gemini.embedText(richText);
+            let embedding: number[] = [];
+            try {
+                embedding = await this.gemini.embedText(richText);
+            } catch {
+                embedding = [];
+            }
 
             const topicDoc = await this.topicModel.create({
                 bookId: bId,
@@ -1538,9 +1618,14 @@ Return STRICT JSON:
         const hasEmbeddings = chunks.some(
             (c: any) => Array.isArray(c.embedding) && c.embedding.length > 0,
         );
-        const queryVec = hasEmbeddings
-            ? await this.gemini.embedText(params.query)
-            : [];
+        let queryVec: number[] = [];
+        if (hasEmbeddings) {
+            try {
+                queryVec = await this.gemini.embedText(params.query);
+            } catch {
+                queryVec = [];
+            }
+        }
 
         const scored = chunks.map((c: any) => {
             const textNorm = this.normalizeForMatch(
@@ -1581,7 +1666,7 @@ Return STRICT JSON:
     }
 
     // =========================================================================
-    // 6. DYNAMIC RECORDED YOUTUBE LECTURE MATCHER (NO DUPLICATES, BOOK-SAFE)
+    // 6. DYNAMIC RECORDED LECTURE MATCHER (UPLOADED VIDEOS + YOUTUBE, BOOK-SAFE)
     // =========================================================================
     async findMatchedLectures(params: {
         className?: string;
@@ -1630,7 +1715,10 @@ Return STRICT JSON:
                 continue;
             }
 
-            const url = String(pl.youtubeUrl || pl.playlistUrl || '').trim();
+            const isUploadedVideo = pl.linkType === 'uploaded_video';
+            const url = isUploadedVideo
+                ? String(pl.videoUrl || '').trim()
+                : String(pl.youtubeUrl || pl.playlistUrl || '').trim();
             if (!url || seenUrls.has(url)) continue;
 
             const sameChapterId =
@@ -1641,7 +1729,7 @@ Return STRICT JSON:
                 params.chapterNumber &&
                 Number(pl.chapterNumber) === Number(params.chapterNumber);
             const hay = this.normalizeForMatch(
-                `${pl.lectureTitle || ''} ${pl.playlistTitle || ''} ${pl.chapterName || ''} ${pl.topic || ''}`,
+                `${pl.lectureTitle || ''} ${pl.playlistTitle || ''} ${pl.chapterName || ''} ${pl.topic || ''} ${pl.description || ''}`,
             );
             const topicMatch =
                 topicNorm &&
@@ -1651,16 +1739,20 @@ Return STRICT JSON:
 
             let priority = 99;
             let matchReason = '';
-            if (pl.linkType === 'chapter_wise') {
+            if (isUploadedVideo || pl.linkType === 'chapter_wise') {
                 if (topicMatch && (sameChapterId || sameChapterNum || titleMatch)) {
-                    priority = 1;
-                    matchReason = `Exact topic & chapter match`;
+                    priority = isUploadedVideo ? 0 : 1;
+                    matchReason = isUploadedVideo
+                        ? 'Teacher recorded video — exact topic & chapter match'
+                        : 'Exact topic & chapter match';
                 } else if (sameChapterId || sameChapterNum || titleMatch) {
-                    priority = 2;
-                    matchReason = `Chapter ${params.chapterNumber || ''} lecture`;
+                    priority = isUploadedVideo ? 1 : 2;
+                    matchReason = isUploadedVideo
+                        ? `Teacher recorded video — Chapter ${params.chapterNumber || ''}`
+                        : `Chapter ${params.chapterNumber || ''} lecture`;
                 } else if (topicMatch) {
                     priority = 3;
-                    matchReason = `Topic match`;
+                    matchReason = 'Topic match';
                 } else {
                     continue;
                 }
@@ -1672,15 +1764,18 @@ Return STRICT JSON:
             seenUrls.add(url);
             results.push({
                 id: pl._id.toString(),
-                source: 'playlist',
+                source: isUploadedVideo ? 'uploaded_video' : 'playlist',
                 linkType: pl.linkType || 'complete_playlist',
-                title: pl.lectureTitle || pl.playlistTitle,
+                title: pl.lectureTitle || pl.playlistTitle || pl.topic || 'Lecture Video',
                 bookName: pl.bookName || '',
                 chapterName: pl.chapterName || params.chapterTitle || '',
                 chapterNumber: pl.chapterNumber ?? params.chapterNumber ?? null,
-                topic: pl.topic || params.topic || '',
-                youtubeUrl: url,
-                playlistId: pl.playlistId || '',
+                topic: pl.topic || '',
+                description: pl.description || '',
+                youtubeUrl: isUploadedVideo ? '' : url,
+                videoUrl: isUploadedVideo ? url : '',
+                fileName: pl.fileName || '',
+                playlistId: isUploadedVideo ? '' : pl.playlistId || '',
                 matchReason,
                 priority,
             });
@@ -1701,9 +1796,9 @@ Return STRICT JSON:
                 continue;
             }
 
-            const url = String(
-                lec.youtubeUrl || lec.videoUrl || lec.playlistUrl || '',
-            ).trim();
+            const ytUrl = String(lec.youtubeUrl || lec.playlistUrl || '').trim();
+            const vidUrl = String(lec.videoUrl || '').trim();
+            const url = ytUrl || vidUrl;
             if (!url || seenUrls.has(url)) continue;
 
             const sameChapterId =
@@ -1726,13 +1821,15 @@ Return STRICT JSON:
             results.push({
                 id: lec._id.toString(),
                 source: 'recorded_lecture',
-                linkType: 'chapter_wise',
+                linkType: vidUrl && !ytUrl ? 'uploaded_video' : 'chapter_wise',
                 title: lec.title,
                 bookName: '',
                 chapterName: lec.chapterId?.title || params.chapterTitle || '',
                 chapterNumber: lec.chapterId?.number ?? params.chapterNumber ?? null,
                 topic: lec.topic || params.topic || '',
-                youtubeUrl: url,
+                description: lec.description || '',
+                youtubeUrl: ytUrl,
+                videoUrl: vidUrl,
                 duration: lec.duration || '',
                 instructor: lec.instructor || '',
                 matchReason: topicMatch ? 'Topic & chapter lecture' : 'Chapter lecture',
@@ -1834,6 +1931,7 @@ Return STRICT JSON:
             chapterNumber?: number | null;
             chapterName?: string;
             topic?: string;
+            description?: string;
         },
     ) {
         const pId = this.toObjectId(playlistId, 'lecture');
@@ -1862,6 +1960,8 @@ Return STRICT JSON:
         if (dto.chapterNumber !== undefined) doc.chapterNumber = dto.chapterNumber;
         if (dto.chapterName !== undefined) doc.chapterName = dto.chapterName.trim();
         if (dto.topic !== undefined) (doc as any).topic = dto.topic.trim();
+        if (dto.description !== undefined)
+            (doc as any).description = dto.description.trim();
 
         await doc.save();
         return { ok: true, message: 'Lecture mapping updated successfully.' };

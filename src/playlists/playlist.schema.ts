@@ -19,7 +19,7 @@ export class SubjectPlaylist {
 
   @Prop({
     type: String,
-    enum: ['complete_playlist', 'chapter_wise'],
+    enum: ['complete_playlist', 'chapter_wise', 'uploaded_video'],
     default: 'complete_playlist',
   })
   linkType?: string;
@@ -37,19 +37,31 @@ export class SubjectPlaylist {
   topic?: string;
 
   @Prop({ type: String, default: '', trim: true })
+  description?: string;
+
+  @Prop({ type: String, default: '', trim: true })
   lectureTitle?: string;
 
-  @Prop({ type: String, required: true, trim: true })
-  playlistTitle: string;
+  @Prop({ type: String, default: '', trim: true })
+  playlistTitle?: string;
 
   @Prop({ type: String, default: '', trim: true })
   youtubeUrl?: string;
 
-  @Prop({ type: String, required: true, trim: true })
-  playlistUrl: string;
+  @Prop({ type: String, default: '', trim: true })
+  playlistUrl?: string;
 
-  @Prop({ type: String, required: true, trim: true })
-  playlistId: string;
+  @Prop({ type: String, default: '', trim: true })
+  playlistId?: string;
+
+  @Prop({ type: String, default: '', trim: true })
+  videoUrl?: string;
+
+  @Prop({ type: String, default: '', trim: true })
+  fileName?: string;
+
+  @Prop({ type: String, default: '', trim: true })
+  cloudinaryPublicId?: string;
 
   @Prop({ type: String, required: true, unique: true })
   uniqueKey: string;
@@ -65,3 +77,4 @@ export const SubjectPlaylistSchema =
   SchemaFactory.createForClass(SubjectPlaylist);
 
 SubjectPlaylistSchema.index({ className: 1, subjectName: 1 });
+SubjectPlaylistSchema.index({ bookId: 1, chapterId: 1 });

@@ -31,6 +31,13 @@ export type ExerciseSolveMode =
     | 'NUMERICAL'
     | 'SPECIFIC';
 
+export type TutorLanguagePref =
+    | 'AUTO'
+    | 'ENGLISH'
+    | 'SIMPLE_ENGLISH'
+    | 'URDU'
+    | 'ROMAN_URDU';
+
 @Injectable()
 export class StudyAssistantService {
     private readonly logger = new Logger(StudyAssistantService.name);
@@ -65,7 +72,6 @@ export class StudyAssistantService {
         if (!book) throw new NotFoundException('Uploaded textbook not found.');
         if (!chapter) throw new NotFoundException('Selected chapter not found.');
 
-        // Strict book isolation: ensure chapter belongs to this uploaded book
         if (chapter.bookId && String(chapter.bookId) !== String(bId)) {
             throw new BadRequestException(
                 'Selected chapter does not belong to the selected textbook.',
@@ -88,6 +94,141 @@ export class StudyAssistantService {
             boardName: b.boardId?.shortName || b.boardId?.name || '',
             bounds,
         };
+    }
+
+    private cleanMathFormatting(raw: string): string {
+        return String(raw || '')
+            .replace(/\$\$/g, '')
+            .replace(/\\text\{([^}]*)\}/g, '$1')
+            .replace(/\\mathrm\{([^}]*)\}/g, '$1')
+            .replace(/\\mathbf\{([^}]*)\}/g, '$1')
+            .replace(/\\frac\{([^}]*)\}\{([^}]*)\}/g, '($1 / $2)')
+            .replace(/\\times/g, '×')
+            .replace(/\\div/g, '÷')
+            .replace(/\\pm/g, '±')
+            .replace(/\\approx/g, '≈')
+            .replace(/\\leq/g, '≤')
+            .replace(/\\geq/g, '≥')
+            .replace(/\\neq/g, '≠')
+            .replace(/\\rightarrow/g, '→')
+            .replace(/\\cdot/g, '·')
+            .replace(/\\degree|\^\\circ/g, '°')
+            .replace(/\$([^$\n]{1,120})\$/g, '$1')
+            .replace(/[ \t]+\n/g, '\n')
+            .trim();
+    }
+
+    private detectConversationalIntent(
+        rawMessage: string,
+        hasHistory: boolean,
+    ): {
+        isFastConversational: boolean;
+        isSmallTalk: boolean;
+        requestedLanguage: TutorLanguagePref | null;
+        intentTag:
+        | 'SMALL_TALK'
+        | 'LANGUAGE_SWITCH'
+        | 'FOLLOW_UP'
+        | 'TEXTBOOK_QUERY';
+    } {
+        const msg = String(rawMessage || '').trim();
+        const low = msg.toLowerCase();
+
+        const smallTalkRegex =
+            /^(?:hi+|hello+|hey+|salam|assalam[\s-]*o?[\s-]*alaikum|aoa|thanks?|thank\s*you|thx|shukriya|jazak\s*allah|ok+|okk+|okay|good|great|nice|awesome|got\s*it|samajh\s*aa\s*gaya|theek\s*hai|bye|allah\s*hafiz)[\s!.?]*$/i;
+        if (smallTalkRegex.test(low)) {
+            return {
+                isFastConversational: true,
+                isSmallTalk: true,
+                requestedLanguage: null,
+                intentTag: 'SMALL_TALK',
+            };
+        }
+
+        const asksRomanUrdu =
+            /\broman\s*urdu\b/i.test(low) ||
+            /\bhindi\s*english\b/i.test(low) ||
+            /\bminglish\b/i.test(low);
+        const asksUrduScript =
+            !asksRomanUrdu &&
+            (/\b(?:in\s+urdu|urdu\s+(?:mein|main|mai|me)|urdu\s+language|translate\s+(?:to|into)\s+urdu|urdu\s+mein\s+samjh|urdu\s+mai\s+samj)/i.test(
+                low,
+            ) ||
+                /اردو/.test(msg));
+        const asksSimpleEnglish =
+            /\b(?:simple\s+english|easy\s+english|in\s+english|english\s+(?:mein|main|mai)|easier\s+words|simpler\s+words)\b/i.test(
+                low,
+            );
+
+        const requestedLanguage: TutorLanguagePref | null = asksRomanUrdu
+            ? 'ROMAN_URDU'
+            : asksUrduScript
+                ? 'URDU'
+                : asksSimpleEnglish
+                    ? 'SIMPLE_ENGLISH'
+                    : null;
+
+        const refersToPrevious =
+            hasHistory &&
+            (msg.length <= 95 &&
+                /\b(?:is\s+topic|this\s+topic|is\s+ko|isko|ise|isay|this|it|above|previous|same|dobara|phir\s+se|again|more|aur\s+batao|explain\s+more|detail|make\s+it\s+easier|simpler|easier|example|misal|real[\s-]*life|summarize|summary|khulasa|short\s+note|ask\s+me|quiz\s+me|practice\s+question|test\s+me|urdu|roman\s*urdu|english)\b/i.test(
+                    low,
+                ));
+
+        if (requestedLanguage && refersToPrevious) {
+            return {
+                isFastConversational: true,
+                isSmallTalk: false,
+                requestedLanguage,
+                intentTag: 'LANGUAGE_SWITCH',
+            };
+        }
+
+        if (refersToPrevious) {
+            return {
+                isFastConversational: true,
+                isSmallTalk: false,
+                requestedLanguage,
+                intentTag: 'FOLLOW_UP',
+            };
+        }
+
+        return {
+            isFastConversational: false,
+            isSmallTalk: false,
+            requestedLanguage,
+            intentTag: 'TEXTBOOK_QUERY',
+        };
+    }
+
+    private buildLanguageDirective(
+        effectiveLang: TutorLanguagePref,
+        rawMessage: string,
+    ): string {
+        if (effectiveLang === 'URDU') {
+            return 'Write your explanation clearly in natural, proper URDU SCRIPT (اردو), keeping scientific/technical textbook terms in English where helpful (for example: Vernier Calipers / ورنئیر کیلیپرز) so Pakistani board students understand easily.';
+        }
+        if (effectiveLang === 'ROMAN_URDU') {
+            return 'Write your explanation in friendly, natural Roman Urdu (Urdu written in English letters, e.g., "Yeh concept bohat asaan hai..."), keeping official textbook definitions, formulas, and technical terms accurate in English.';
+        }
+        if (effectiveLang === 'SIMPLE_ENGLISH') {
+            return 'Write in very simple, beginner-friendly English with short clear sentences suitable for Pakistani school students.';
+        }
+        if (effectiveLang === 'ENGLISH') {
+            return 'Write in clear, well-structured, Pakistani board-exam-ready standard English.';
+        }
+
+        if (/[\u0600-\u06FF]/.test(rawMessage)) {
+            return 'The student wrote in Urdu script — reply naturally in clear Urdu script (اردو).';
+        }
+        if (
+            /\b(?:kya|hai|hain|mein|main|mai|samjhao|samjao|samjaoo|batao|bataen|kaise|kyun|shukriya|asaan|misal|mukhtasar|kardo|karo)\b/i.test(
+                rawMessage,
+            )
+        ) {
+            return 'The student wrote in Roman Urdu — reply naturally in clear, friendly Roman Urdu (keeping official textbook terms and formulas in English).';
+        }
+        return 'Match the student’s language naturally: reply in clear, friendly, easy-to-understand English (or Urdu / Roman Urdu if requested).';
     }
 
     // =========================================================================
@@ -151,7 +292,7 @@ export class StudyAssistantService {
     }
 
     // =========================================================================
-    // 2. AI TEXTBOOK TUTOR — ASK ANYTHING (RAG + MULTIMODAL PDF + CITATIONS)
+    // 2. CHATGPT-LIKE CONVERSATIONAL AI TEXTBOOK TUTOR (FAST, ZERO TIMEOUTS!)
     // =========================================================================
     async askTextbookTutor(
         userId: string,
@@ -162,7 +303,7 @@ export class StudyAssistantService {
             chapterId: string;
             topic?: string;
             message: string;
-            languagePreference?: 'AUTO' | 'ENGLISH' | 'SIMPLE_ENGLISH' | 'ROMAN_URDU';
+            languagePreference?: TutorLanguagePref;
         },
     ) {
         const uId = this.syncService.toObjectId(userId, 'user');
@@ -174,209 +315,301 @@ export class StudyAssistantService {
         const ctx = await this.resolveContext(dto.bookId, dto.chapterId);
         const sessionId = dto.sessionId?.trim() || `study-${Date.now()}`;
         const topic = String(dto.topic || '').trim();
-        const langPref = dto.languagePreference || 'AUTO';
+        const explicitLang: TutorLanguagePref = dto.languagePreference || 'AUTO';
 
-        // Ensure chapter is deep-indexed at least once (non-blocking fallback to direct PDF slice)
-        const existingChunksCount = await this.chunkModel.countDocuments({
-            bookId: ctx.bookId,
-            chapterId: ctx.chapterId,
-        });
-        if (existingChunksCount === 0) {
+        // 1. Load up to 14 recent messages from this conversation session FIRST
+        const historyDocs = await this.messageModel
+            .find({ userId: uId, sessionId })
+            .sort({ createdAt: -1 })
+            .limit(14)
+            .lean();
+
+        const orderedHistory = [...historyDocs].reverse();
+        const hasHistory = orderedHistory.length > 0;
+
+        // 2. Detect natural conversational follow-ups, greetings, or language switches
+        const intent = this.detectConversationalIntent(message, hasHistory);
+        const effectiveLang: TutorLanguagePref =
+            intent.requestedLanguage || explicitLang;
+
+        const recentConversation = orderedHistory
+            .map((m: any) => {
+                const who = m.role === 'user' ? 'Student' : 'Tutor';
+                const snippet = String(m.content || '').slice(0, 1400);
+                return `${who}: ${snippet}`;
+            })
+            .join('\n\n')
+            .slice(0, 9500);
+
+        // 3. Retrieve textbook chunks + stored chapter text (NEVER run slow syncChapterDeepIndex in live chat!)
+        let retrievedChunks: any[] = [];
+        let storedPageText = '';
+        let pdfSlice: any = null;
+        let matchedLectures: any[] = [];
+
+        if (!intent.isSmallTalk) {
             try {
-                await this.syncService.syncChapterDeepIndex(
-                    dto.bookId,
-                    dto.chapterId,
-                    false,
-                );
+                retrievedChunks = await this.syncService.retrieveRelevantChunks({
+                    bookId: dto.bookId,
+                    chapterId: dto.chapterId,
+                    query: topic ? `${topic}: ${message}` : message,
+                    topK: 6,
+                });
             } catch (err: any) {
                 this.logger.warn(
-                    `On-demand chapter indexing fallback: ${err?.message || err}`,
+                    `retrieveRelevantChunks fallback: ${err?.message || err}`,
                 );
             }
-        }
 
-        // Retrieve top textbook chunks strictly from THIS book & chapter
-        const retrievedChunks = await this.syncService.retrieveRelevantChunks({
-            bookId: dto.bookId,
-            chapterId: dto.chapterId,
-            query: topic ? `${topic}: ${message}` : message,
-            topK: 6,
-        });
-
-        // Slice exact matching PDF pages so Gemini visually reads formulas, diagrams, tables & scanned text!
-        let sliceStart = ctx.bounds.startPdfPage;
-        let sliceEnd = Math.min(ctx.bounds.endPdfPage, ctx.bounds.startPdfPage + 11);
-        if (retrievedChunks.length > 0) {
-            const chunkPages = retrievedChunks
-                .map((c) => Number(c.pdfPage))
-                .filter(
-                    (p) => p >= ctx.bounds.startPdfPage && p <= ctx.bounds.endPdfPage,
-                );
-            if (chunkPages.length > 0) {
-                const minP = Math.max(
-                    ctx.bounds.startPdfPage,
-                    Math.min(...chunkPages) - 1,
-                );
-                const maxP = Math.min(
-                    ctx.bounds.endPdfPage,
-                    Math.max(...chunkPages) + 1,
-                );
-                sliceStart = minP;
-                sliceEnd = Math.min(maxP, minP + 11);
-            }
-        }
-
-        const [pdfSlice, historyDocs, matchedLectures] = await Promise.all([
-            ctx.book.pdfUrl
-                ? this.syncService.slicePdfPagesBase64(
+            if (retrievedChunks.length === 0) {
+                storedPageText = await this.syncService.getChapterPageTexts(
                     dto.bookId,
-                    ctx.book.pdfUrl,
-                    sliceStart,
-                    sliceEnd,
-                    12,
-                )
-                : Promise.resolve(null),
-            this.messageModel
-                .find({ userId: uId, sessionId })
-                .sort({ createdAt: -1 })
-                .limit(6)
-                .lean(),
-            this.syncService.findMatchedLectures({
-                className: ctx.className,
-                subjectName: ctx.subjectName,
-                bookId: dto.bookId,
-                chapterId: dto.chapterId,
-                chapterNumber: ctx.chapter.number,
-                chapterTitle: ctx.chapter.title,
-                topic: topic || message,
-            }),
-        ]);
-
-        const recentConversation = historyDocs
-            .reverse()
-            .map((m: any) => `${m.role === 'user' ? 'Student' : 'Tutor'}: ${m.content}`)
-            .join('\n')
-            .slice(0, 3500);
-
-        const chunksContext = retrievedChunks
-            .map(
-                (c, i) =>
-                    `[CHUNK ${i + 1} | PDF Page ${c.pdfPage}${c.printedPage ? ` (Book p.${c.printedPage})` : ''} | Topic: ${c.topicName}]\n${c.text}`,
-            )
-            .join('\n\n')
-            .slice(0, 16000);
-
-        const languageDirective =
-            langPref === 'ROMAN_URDU'
-                ? 'Write the explanation in clear, friendly Roman Urdu (keeping official scientific/textbook terms and formulas in English).'
-                : langPref === 'SIMPLE_ENGLISH'
-                    ? 'Write in very simple, beginner-friendly English suitable for Pakistani school students.'
-                    : langPref === 'ENGLISH'
-                        ? 'Write in clear, board-exam-ready standard English.'
-                        : 'Match the student’s language naturally (if they ask in Roman Urdu, reply in clear Roman Urdu; otherwise reply in clear, easy-to-understand English).';
-
-        const systemInstruction = `You are PaperPilot AI's Official Textbook Study Tutor for Pakistani Board Students (${ctx.className} — ${ctx.subjectName}).
-Selected Textbook: "${ctx.book.title}"
-Selected Chapter: Chapter ${ctx.chapter.number}: ${ctx.chapter.title} (Strict PDF Pages ${ctx.bounds.startPdfPage}–${ctx.bounds.endPdfPage}).
-${pdfSlice
-                ? `ATTACHED PDF: Original textbook pages ${pdfSlice.actualStart} to ${pdfSlice.actualEnd} (page 1 of attachment = original PDF page ${pdfSlice.actualStart}). Visually verify definitions, diagrams, formulas, tables, worked examples, and numericals directly from these pages!`
-                : ''
+                    ctx.bounds.startPdfPage,
+                    ctx.bounds.endPdfPage,
+                    12000,
+                );
+                if (!storedPageText && ctx.chapter.rawText) {
+                    storedPageText = String(ctx.chapter.rawText).slice(0, 12000);
+                }
             }
-CRITICAL RULES:
-1. Ground your answer STRICTLY in this uploaded textbook chapter (${ctx.book.title}, Chapter ${ctx.chapter.number}). NEVER mix concepts from other books or other chapters.
-2. ${languageDirective}
-3. Clearly structure your response with clean sections where helpful:
-   - **Original Textbook Content** (exact definition / formula / fact from the book, with PDF page number)
-   - **Simple Explanation** (step-by-step easy breakdown)
-   - **Examples / Exam Tips** (board exam tips, solved examples, or comparison table if asked)
-4. If the student asks about something that is NOT present in this chapter/textbook, honestly state: "This specific detail is not found in Chapter ${ctx.chapter.number} (${ctx.chapter.title}) of your uploaded textbook" and briefly suggest what related topic IS in this chapter (and you may offer a clearly labeled "General Concept Note" if helpful).
-5. For any numerical calculation asked in chat, always show: Given Data → Required → Formula → Substitution → Calculation → Final Answer with units.
-6. Return STRICT JSON only.`;
 
-        const prompt = `STUDENT CONTEXT:
+            // Only slice PDF visually for real textbook questions (skip on fast conversational follow-ups / translations!)
+            const shouldAttachPdfSlice =
+                !intent.isFastConversational &&
+                Boolean(ctx.book.pdfUrl) &&
+                (retrievedChunks.length === 0 ||
+                    /\b(?:diagram|figure|table|formula|equation|numerical|example|solve|page|exercise|graph|circuit|chart|image)\b/i.test(
+                        message,
+                    ));
+
+            let sliceStart = ctx.bounds.startPdfPage;
+            let sliceEnd = Math.min(ctx.bounds.endPdfPage, ctx.bounds.startPdfPage + 5);
+            if (retrievedChunks.length > 0) {
+                const chunkPages = retrievedChunks
+                    .map((c) => Number(c.pdfPage))
+                    .filter(
+                        (p) => p >= ctx.bounds.startPdfPage && p <= ctx.bounds.endPdfPage,
+                    );
+                if (chunkPages.length > 0) {
+                    const minP = Math.max(
+                        ctx.bounds.startPdfPage,
+                        Math.min(...chunkPages),
+                    );
+                    const maxP = Math.min(
+                        ctx.bounds.endPdfPage,
+                        Math.max(...chunkPages),
+                    );
+                    sliceStart = minP;
+                    sliceEnd = Math.min(maxP, minP + 5);
+                }
+            }
+
+            const [sliceRes, lecturesRes] = await Promise.all([
+                shouldAttachPdfSlice
+                    ? this.syncService
+                        .slicePdfPagesBase64(
+                            dto.bookId,
+                            ctx.book.pdfUrl,
+                            sliceStart,
+                            sliceEnd,
+                            6,
+                        )
+                        .catch(() => null)
+                    : Promise.resolve(null),
+                this.syncService
+                    .findMatchedLectures({
+                        className: ctx.className,
+                        subjectName: ctx.subjectName,
+                        bookId: dto.bookId,
+                        chapterId: dto.chapterId,
+                        chapterNumber: ctx.chapter.number,
+                        chapterTitle: ctx.chapter.title,
+                        topic: topic || message,
+                    })
+                    .catch(() => []),
+            ]);
+
+            pdfSlice = sliceRes;
+            matchedLectures = lecturesRes;
+        }
+
+        const chunksContext =
+            retrievedChunks.length > 0
+                ? retrievedChunks
+                    .map(
+                        (c, i) =>
+                            `[CHUNK ${i + 1} | PDF Page ${c.pdfPage}${c.printedPage ? ` (Book p.${c.printedPage})` : ''} | Topic: ${c.topicName}]\n${c.text}`,
+                    )
+                    .join('\n\n')
+                    .slice(0, 14000)
+                : storedPageText;
+
+        const languageDirective = this.buildLanguageDirective(
+            effectiveLang,
+            message,
+        );
+
+        const chapterTopicsList = Array.isArray(ctx.chapter.topics)
+            ? ctx.chapter.topics.slice(0, 20).join(', ')
+            : '';
+
+        const conversationalBehaviorDirective =
+            intent.intentTag === 'SMALL_TALK'
+                ? 'The student sent a friendly greeting, thank-you, or acknowledgement. Reply warmly, briefly, and naturally like ChatGPT (2–3 friendly sentences), and ask how you can help next with this chapter. Do NOT dump a textbook lecture or fake citations.'
+                : intent.intentTag === 'LANGUAGE_SWITCH'
+                    ? 'The student is asking you to re-explain or translate the PREVIOUS explanation from the conversation into another language (Urdu / Roman Urdu / Simple English). Immediately re-explain the exact previous topic clearly in the requested language WITHOUT asking the student to repeat their question!'
+                    : intent.intentTag === 'FOLLOW_UP'
+                        ? 'The student is asking a natural follow-up to the ongoing conversation (e.g., simplify, give an example, explain more, summarize, or ask practice questions). Continue smoothly from the previous messages without repeating everything unnecessarily.'
+                        : 'Give a clear, friendly, ChatGPT-quality educational explanation grounded strictly in the selected textbook chapter.';
+
+        const systemInstruction = `You are PaperPilot AI's Conversational Study Tutor — designed to feel as natural, intelligent, warm, and helpful as ChatGPT while staying grounded in the student's uploaded Pakistani Board textbook.
+
+ACTIVE STUDY CONTEXT:
 - Class: ${ctx.className}
 - Subject: ${ctx.subjectName}
-- Textbook: ${ctx.book.title}
-- Chapter ${ctx.chapter.number}: ${ctx.chapter.title} (PDF p.${ctx.bounds.startPdfPage}–${ctx.bounds.endPdfPage})
-${topic ? `- Focused Topic: ${topic}` : ''}
+- Uploaded Textbook: "${ctx.book.title}"
+- Active Chapter: Chapter ${ctx.chapter.number}: ${ctx.chapter.title} (PDF Pages ${ctx.bounds.startPdfPage}–${ctx.bounds.endPdfPage})
+${chapterTopicsList ? `- Chapter Topics: ${chapterTopicsList}` : ''}
+${pdfSlice
+                ? `ATTACHED PDF: Original textbook pages ${pdfSlice.actualStart} to ${pdfSlice.actualEnd} (page 1 of attachment = original PDF page ${pdfSlice.actualStart}).`
+                : ''
+            }
 
-${recentConversation ? `--- RECENT CONVERSATION ---\n${recentConversation}\n` : ''}
-${chunksContext ? `--- RETRIEVED TEXTBOOK CONTENT ---\n${chunksContext}\n` : ''}
+CORE RULES:
+1. ${conversationalBehaviorDirective}
+2. LANGUAGE RULE: ${languageDirective}
+3. CONVERSATION MEMORY: Always remember the ongoing chat above. If the student says "Urdu mein samjhao", "Roman Urdu mein batao", "example do", "make it easier", "summarize", or "ask me questions", directly apply it to the topic just discussed!
+4. STRICT BOOK ISOLATION: For textbook questions, stay grounded in "${ctx.book.title}" Chapter ${ctx.chapter.number} (${ctx.chapter.title}). Never mix another subject or class textbook unless the student is explicitly referring back to the immediately preceding message in the same chat.
+5. CLEAN FORMATTING (CRITICAL):
+   - NEVER use raw LaTeX delimiters like $$...$$, $...$, \\text{}, \\frac{}, or \\times!
+   - Write all equations cleanly in readable plain text using Unicode math symbols (×, ÷, ±, °, ², ³, →, ≈), e.g.: Reading = 4.3 cm + (0.01 cm × 4) = 4.34 cm.
+   - Use clean headings, bullet points, bold key terms, and easy real-life examples.
+6. HELPFUL FOLLOW-UP: After a full explanation (not on a simple "thanks/bye"), end with 1 short, natural follow-up line offering a next step (e.g., offering an Urdu/Roman Urdu version, a real-life example, or 2–3 quick practice questions).
+7. Return STRICT JSON only.`;
 
-STUDENT QUESTION:
+        const prompt = `${recentConversation ? `--- CONVERSATION HISTORY (OLDEST TO NEWEST) ---\n${recentConversation}\n--- END HISTORY ---\n\n` : ''}${chunksContext
+                ? `--- UPLOADED TEXTBOOK CONTENT (Chapter ${ctx.chapter.number}: ${ctx.chapter.title}) ---\n${chunksContext}\n--- END TEXTBOOK CONTENT ---\n\n`
+                : ''
+            }${topic ? `Focused Topic Selected by Student: ${topic}\n` : ''}STUDENT MESSAGE:
 ${message}
 
 Return STRICT JSON:
 {
-  "answer": "Complete, well-formatted educational response separating Original Textbook Content, Simple Explanation, and Examples/Exam Tips.",
+  "answer": "Natural, well-formatted ChatGPT-style response with zero raw LaTeX delimiters",
   "foundInTextbook": true,
-  "detectedTopic": "Clean topic name inside this chapter",
+  "detectedTopic": "Clean topic name",
   "sourceCitations": [
     {
       "pdfPage": ${ctx.bounds.startPdfPage},
       "printedPage": ${ctx.bounds.printedStartPage},
-      "label": "${ctx.className} → ${ctx.subjectName} → Ch ${ctx.chapter.number}: ${ctx.chapter.title} → PDF Page ${ctx.bounds.startPdfPage}",
-      "excerpt": "Short 1-line reference of what appears on this page"
+      "label": "${ctx.className} → ${ctx.subjectName} → Ch ${ctx.chapter.number} → PDF p.${ctx.bounds.startPdfPage}",
+      "excerpt": "Short 1-line note"
     }
   ]
 }`;
 
-        const aiRes = await this.gemini.generate({
-            prompt,
-            systemInstruction,
-            inlineData: pdfSlice ? pdfSlice.inlineData : null,
-            expectJson: true,
-            modelRole: 'primary',
-        });
-
-        const answerText =
-            typeof aiRes?.answer === 'string' && aiRes.answer.trim()
-                ? aiRes.answer.trim()
-                : 'I reviewed your uploaded chapter, please ask your question again with a bit more detail.';
-
-        const rawCitations = Array.isArray(aiRes?.sourceCitations)
-            ? aiRes.sourceCitations
-            : [];
-        const citationsMap = new Map<number, any>();
-        for (const c of rawCitations) {
-            const p = Number(c?.pdfPage);
-            if (
-                Number.isInteger(p) &&
-                p >= ctx.bounds.startPdfPage &&
-                p <= ctx.bounds.endPdfPage &&
-                !citationsMap.has(p)
-            ) {
-                const printed =
-                    Number(c?.printedPage) ||
-                    ctx.bounds.printedStartPage + Math.max(0, p - ctx.bounds.startPdfPage);
-                citationsMap.set(p, {
-                    pdfPage: p,
-                    printedPage: printed,
-                    label: `${ctx.className} → ${ctx.subjectName} → Ch ${ctx.chapter.number} → PDF p.${p}`,
-                    excerpt: String(c?.excerpt || '').trim(),
+        let aiRes: any = null;
+        try {
+            aiRes = await this.gemini.generate({
+                prompt,
+                systemInstruction,
+                inlineData: pdfSlice ? pdfSlice.inlineData : null,
+                expectJson: true,
+                modelRole: 'primary',
+            });
+        } catch (jsonErr: any) {
+            this.logger.warn(
+                `askTextbookTutor JSON mode fallback to plain text: ${jsonErr?.message || jsonErr}`,
+            );
+            try {
+                const plainReply = await this.gemini.generate({
+                    prompt: `${prompt}\n\nRespond directly as helpful study text (plain markdown, no JSON wrapper).`,
+                    systemInstruction: systemInstruction.replace(
+                        '7. Return STRICT JSON only.',
+                        '7. Reply directly in clean Markdown.',
+                    ),
+                    inlineData: null,
+                    expectJson: false,
+                    modelRole: 'primary',
                 });
+                aiRes = {
+                    answer:
+                        typeof plainReply === 'string'
+                            ? plainReply
+                            : String(plainReply?.answer || plainReply?.text || ''),
+                    foundInTextbook: true,
+                    detectedTopic: topic || ctx.chapter.title,
+                    sourceCitations: [],
+                };
+            } catch (fallbackErr: any) {
+                this.logger.error(
+                    `askTextbookTutor final fallback error: ${fallbackErr?.message || fallbackErr}`,
+                );
+                throw new BadRequestException(
+                    'AI Tutor is temporarily busy. Please try sending your message again in a moment.',
+                );
             }
         }
 
-        if (citationsMap.size === 0 && retrievedChunks.length > 0) {
-            for (const rc of retrievedChunks.slice(0, 2)) {
-                const p = Math.max(
-                    ctx.bounds.startPdfPage,
-                    Math.min(
-                        ctx.bounds.endPdfPage,
-                        Number(rc.pdfPage) || ctx.bounds.startPdfPage,
-                    ),
-                );
-                if (!citationsMap.has(p)) {
+        const rawAnswer =
+            typeof aiRes?.answer === 'string' && aiRes.answer.trim()
+                ? aiRes.answer.trim()
+                : typeof aiRes === 'string' && aiRes.trim()
+                    ? aiRes.trim()
+                    : 'I am ready to help! Could you please tell me which topic or question from this chapter you would like me to explain?';
+
+        const answerText = this.cleanMathFormatting(rawAnswer);
+
+        const citationsMap = new Map<number, any>();
+        if (!intent.isSmallTalk) {
+            const rawCitations = Array.isArray(aiRes?.sourceCitations)
+                ? aiRes.sourceCitations
+                : [];
+            for (const c of rawCitations) {
+                const p = Number(c?.pdfPage);
+                if (
+                    Number.isInteger(p) &&
+                    p >= ctx.bounds.startPdfPage &&
+                    p <= ctx.bounds.endPdfPage &&
+                    !citationsMap.has(p)
+                ) {
+                    const printed =
+                        Number(c?.printedPage) ||
+                        ctx.bounds.printedStartPage +
+                        Math.max(0, p - ctx.bounds.startPdfPage);
                     citationsMap.set(p, {
                         pdfPage: p,
-                        printedPage:
-                            rc.printedPage ||
-                            ctx.bounds.printedStartPage +
-                            Math.max(0, p - ctx.bounds.startPdfPage),
+                        printedPage: printed,
                         label: `${ctx.className} → ${ctx.subjectName} → Ch ${ctx.chapter.number} → PDF p.${p}`,
-                        excerpt: rc.topicName || ctx.chapter.title,
+                        excerpt: String(c?.excerpt || '').trim(),
                     });
+                }
+            }
+
+            if (
+                citationsMap.size === 0 &&
+                retrievedChunks.length > 0 &&
+                intent.intentTag === 'TEXTBOOK_QUERY'
+            ) {
+                for (const rc of retrievedChunks.slice(0, 2)) {
+                    const p = Math.max(
+                        ctx.bounds.startPdfPage,
+                        Math.min(
+                            ctx.bounds.endPdfPage,
+                            Number(rc.pdfPage) || ctx.bounds.startPdfPage,
+                        ),
+                    );
+                    if (!citationsMap.has(p)) {
+                        citationsMap.set(p, {
+                            pdfPage: p,
+                            printedPage:
+                                rc.printedPage ||
+                                ctx.bounds.printedStartPage +
+                                Math.max(0, p - ctx.bounds.startPdfPage),
+                            label: `${ctx.className} → ${ctx.subjectName} → Ch ${ctx.chapter.number} → PDF p.${p}`,
+                            excerpt: rc.topicName || ctx.chapter.title,
+                        });
+                    }
                 }
             }
         }
@@ -415,7 +648,7 @@ Return STRICT JSON:
             role: 'assistant',
             content: answerText,
             sourceCitations,
-            recommendedLectures: matchedLectures,
+            recommendedLectures: intent.isSmallTalk ? [] : matchedLectures,
         });
 
         const savedTimestamp = (savedReply as any).createdAt || Date.now();
@@ -430,7 +663,7 @@ Return STRICT JSON:
                 mode: 'TUTOR',
                 content: answerText,
                 sourceCitations,
-                recommendedLectures: matchedLectures,
+                recommendedLectures: intent.isSmallTalk ? [] : matchedLectures,
                 time: new Date(savedTimestamp).toLocaleTimeString([], {
                     hour: '2-digit',
                     minute: '2-digit',
@@ -530,7 +763,7 @@ Return STRICT JSON:
             mode: ExerciseSolveMode;
             exerciseId?: string;
             specificQuestionText?: string;
-            languagePreference?: 'ENGLISH' | 'SIMPLE_ENGLISH' | 'ROMAN_URDU';
+            languagePreference?: 'ENGLISH' | 'SIMPLE_ENGLISH' | 'URDU' | 'ROMAN_URDU';
         },
     ) {
         this.syncService.toObjectId(userId, 'user');
@@ -538,7 +771,6 @@ Return STRICT JSON:
         const mode: ExerciseSolveMode = dto.mode || 'COMPLETE_EXERCISE';
         const langPref = dto.languagePreference || 'ENGLISH';
 
-        // Ensure exercises are extracted
         let allExercises = await this.exerciseModel
             .find({ bookId: ctx.bookId, chapterId: ctx.chapterId })
             .sort({ orderIndex: 1 })
@@ -585,7 +817,6 @@ Return STRICT JSON:
             targetExercises = allExercises.filter((e: any) => e.category === mode);
         }
 
-        // Determine exact exercise PDF pages (last 4–8 pages of chapter or exact question pages)
         let exStart = Math.max(ctx.bounds.startPdfPage, ctx.bounds.endPdfPage - 7);
         let exEnd = ctx.bounds.endPdfPage;
         if (targetExercises.length > 0) {
@@ -602,13 +833,9 @@ Return STRICT JSON:
 
         const [pdfSlice, chapterChunks, matchedLectures] = await Promise.all([
             ctx.book.pdfUrl
-                ? this.syncService.slicePdfPagesBase64(
-                    dto.bookId,
-                    ctx.book.pdfUrl,
-                    exStart,
-                    exEnd,
-                    12,
-                )
+                ? this.syncService
+                    .slicePdfPagesBase64(dto.bookId, ctx.book.pdfUrl, exStart, exEnd, 10)
+                    .catch(() => null)
                 : Promise.resolve(null),
             this.chunkModel
                 .find({
@@ -620,15 +847,17 @@ Return STRICT JSON:
                 .limit(10)
                 .select('topicName text pdfPage')
                 .lean(),
-            this.syncService.findMatchedLectures({
-                className: ctx.className,
-                subjectName: ctx.subjectName,
-                bookId: dto.bookId,
-                chapterId: dto.chapterId,
-                chapterNumber: ctx.chapter.number,
-                chapterTitle: ctx.chapter.title,
-                topic: targetExercises[0]?.topic || dto.specificQuestionText || '',
-            }),
+            this.syncService
+                .findMatchedLectures({
+                    className: ctx.className,
+                    subjectName: ctx.subjectName,
+                    bookId: dto.bookId,
+                    chapterId: dto.chapterId,
+                    chapterNumber: ctx.chapter.number,
+                    chapterTitle: ctx.chapter.title,
+                    topic: targetExercises[0]?.topic || dto.specificQuestionText || '',
+                })
+                .catch(() => []),
         ]);
 
         const chapterKnowledge = chapterChunks
@@ -646,11 +875,13 @@ Return STRICT JSON:
             .slice(0, 12000);
 
         const languageInstruction =
-            langPref === 'ROMAN_URDU'
-                ? 'Write explanations in clear Roman Urdu while keeping exact textbook question wording, formulas, SI units, and final answers accurate in English.'
-                : langPref === 'SIMPLE_ENGLISH'
-                    ? 'Use very simple, easy-to-memorize English for Pakistani board exam students.'
-                    : 'Write clear, board-exam-ready standard English.';
+            langPref === 'URDU'
+                ? 'Write explanations in clear, proper Urdu script (اردو) while keeping exact textbook question wording, formulas, SI units, and final numeric answers accurate.'
+                : langPref === 'ROMAN_URDU'
+                    ? 'Write explanations in clear Roman Urdu while keeping exact textbook question wording, formulas, SI units, and final answers accurate in English.'
+                    : langPref === 'SIMPLE_ENGLISH'
+                        ? 'Use very simple, easy-to-memorize English for Pakistani board exam students.'
+                        : 'Write clear, board-exam-ready standard English.';
 
         const modeInstruction =
             mode === 'NUMERICAL'
@@ -674,16 +905,11 @@ ${pdfSlice
 ABSOLUTE ACCURACY RULES:
 1. NEVER alter or fabricate textbook questions! Preserve the EXACT original textbook wording in "originalQuestion".
 2. Base every answer strictly on the uploaded textbook chapter content and standard scientific/mathematical accuracy.
-3. For EVERY Numerical Problem (category = "NUMERICAL"), you MUST provide ALL 6 fields:
-   - givenData (list/text of given values with units & conversions)
-   - required (what needs to be found)
-   - formula (exact textbook formula)
-   - substitution (exact numbers substituted)
-   - calculation (clear step-by-step arithmetic)
-   - finalAnswer (exact rounded value with SI units)
-4. If a scanned question is illegible or missing from this chapter, set "needsClarification": true and clearly state what is unclear instead of guessing.
-5. ${languageInstruction}
-6. Return STRICT JSON only.`;
+3. For EVERY Numerical Problem (category = "NUMERICAL"), you MUST provide ALL 6 fields: givenData, required, formula, substitution, calculation, finalAnswer (with SI units).
+4. NEVER use raw LaTeX delimiters like $$...$$ or \\text{...}; write clean plain math with ×, ÷, ², ³, →.
+5. If a scanned question is illegible or missing from this chapter, set "needsClarification": true and clearly state what is unclear instead of guessing.
+6. ${languageInstruction}
+7. Return STRICT JSON only.`;
 
         const prompt = `TASK: ${modeInstruction}
 
@@ -747,16 +973,18 @@ Return STRICT JSON:
                     Math.max(0, safePage - ctx.bounds.startPdfPage),
                 needsClarification: Boolean(s?.needsClarification),
                 clarificationMessage: String(s?.clarificationMessage || '').trim(),
-                givenData: String(s?.givenData || '').trim(),
-                required: String(s?.required || '').trim(),
-                formula: String(s?.formula || '').trim(),
-                substitution: String(s?.substitution || '').trim(),
-                calculation: String(s?.calculation || '').trim(),
+                givenData: this.cleanMathFormatting(String(s?.givenData || '')),
+                required: this.cleanMathFormatting(String(s?.required || '')),
+                formula: this.cleanMathFormatting(String(s?.formula || '')),
+                substitution: this.cleanMathFormatting(String(s?.substitution || '')),
+                calculation: this.cleanMathFormatting(String(s?.calculation || '')),
                 steps: Array.isArray(s?.steps)
-                    ? s.steps.map(String).filter(Boolean)
+                    ? s.steps
+                        .map((st: any) => this.cleanMathFormatting(String(st)))
+                        .filter(Boolean)
                     : [],
-                explanation: String(s?.explanation || '').trim(),
-                finalAnswer: String(s?.finalAnswer || '').trim(),
+                explanation: this.cleanMathFormatting(String(s?.explanation || '')),
+                finalAnswer: this.cleanMathFormatting(String(s?.finalAnswer || '')),
             };
         });
 

@@ -23,6 +23,8 @@ import {
 
 const ALLOWED_CLASSES = ['Class 9', 'Class 10', 'Class 11', 'Class 12'];
 
+type LectureLinkType = 'complete_playlist' | 'chapter_wise' | 'uploaded_video';
+
 @Injectable()
 export class PlaylistsService {
   constructor(
@@ -45,6 +47,38 @@ export class PlaylistsService {
       return `Class ${match[1]}`;
     }
     return clean;
+  }
+
+  private normalizeLinkType(
+    raw: any,
+    fallback: LectureLinkType = 'complete_playlist',
+  ): LectureLinkType {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'uploaded_video') return 'uploaded_video';
+    if (val === 'chapter_wise') return 'chapter_wise';
+    if (val === 'complete_playlist') return 'complete_playlist';
+    return fallback;
+  }
+
+  private validateUploadedVideoUrl(rawUrl: string): string {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) {
+      throw new BadRequestException(
+        'Please upload a lecture video file first.',
+      );
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new BadRequestException('Invalid uploaded video URL.');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new BadRequestException(
+        'Uploaded video URL must be a valid HTTP/HTTPS link.',
+      );
+    }
+    return trimmed;
   }
 
   private extractYouTubeMeta(
@@ -111,18 +145,24 @@ export class PlaylistsService {
   }
 
   private buildUniqueKey(params: {
-    linkType: 'complete_playlist' | 'chapter_wise';
+    linkType: LectureLinkType;
     className: string;
     subjectName: string;
     bookName: string;
+    bookId?: string;
     chapterName?: string;
     youtubeUrl?: string;
+    videoUrl?: string;
   }): string {
     const norm = (s: string) =>
       String(s || '')
         .trim()
         .toLowerCase()
         .replace(/\s+/g, ' ');
+
+    if (params.linkType === 'uploaded_video') {
+      return `uploaded_video::${norm(params.className)}::${norm(params.subjectName)}::${norm(params.bookId || params.bookName)}::${norm(params.chapterName || '')}::${norm(params.videoUrl || '')}`;
+    }
 
     if (params.linkType === 'chapter_wise') {
       return `chapter_wise::${norm(params.className)}::${norm(params.subjectName)}::${norm(params.chapterName || '')}::${norm(params.youtubeUrl || '')}`;
@@ -132,10 +172,17 @@ export class PlaylistsService {
   }
 
   private serializeItem(doc: any): any {
-    const linkType =
-      doc.linkType === 'chapter_wise' ? 'chapter_wise' : 'complete_playlist';
-    const youtubeUrl = doc.youtubeUrl || doc.playlistUrl || '';
-    const lectureTitle = doc.lectureTitle || doc.playlistTitle || '';
+    const linkType = this.normalizeLinkType(doc.linkType, 'complete_playlist');
+    const youtubeUrl =
+      linkType === 'uploaded_video'
+        ? ''
+        : doc.youtubeUrl || doc.playlistUrl || '';
+    const videoUrl =
+      linkType === 'uploaded_video' ? doc.videoUrl || '' : '';
+    const topic = String(doc.topic || '').trim();
+    const description = String(doc.description || '').trim();
+    const lectureTitle =
+      doc.lectureTitle || doc.playlistTitle || topic || '';
 
     return {
       id: doc._id.toString(),
@@ -148,12 +195,16 @@ export class PlaylistsService {
       chapterNumber:
         typeof doc.chapterNumber === 'number' ? doc.chapterNumber : null,
       chapterName: doc.chapterName || '',
-      topic: doc.topic || '',
+      topic,
+      description,
       lectureTitle,
       playlistTitle: lectureTitle,
       youtubeUrl,
       playlistUrl: youtubeUrl,
-      playlistId: doc.playlistId || '',
+      playlistId: linkType === 'uploaded_video' ? '' : doc.playlistId || '',
+      videoUrl,
+      fileName: doc.fileName || '',
+      cloudinaryPublicId: doc.cloudinaryPublicId || '',
       isActive: doc.isActive !== false,
       createdAt: doc.createdAt || null,
       updatedAt: doc.updatedAt || null,
@@ -164,8 +215,11 @@ export class PlaylistsService {
     const [classes, subjects, books, chapters] = await Promise.all([
       this.classModel.find({ isActive: true }).sort({ order: 1 }).lean(),
       this.subjectModel.find({ isActive: true }).sort({ name: 1 }).lean(),
-      this.bookModel.find().sort({ createdAt: -1 }).lean(),
-      this.chapterModel.find().sort({ number: 1, startPdfPage: 1 }).lean(),
+      this.bookModel
+        .find({ isPublished: { $ne: false } })
+        .sort({ createdAt: -1 })
+        .lean(),
+      this.chapterModel.find().sort({ number: 1 }).lean(),
     ]);
 
     const filteredClasses = classes
@@ -187,6 +241,10 @@ export class PlaylistsService {
         .map((sub: any) => {
           const subId = sub._id.toString();
 
+          const subjectAllChapters = chapters
+            .filter((ch: any) => ch.subjectId?.toString() === subId)
+            .sort((a: any, b: any) => (a.number || 0) - (b.number || 0));
+
           const subBooks = books
             .filter(
               (b: any) =>
@@ -194,55 +252,70 @@ export class PlaylistsService {
                 b.subjectId?.toString() === subId,
             )
             .map((b: any) => {
-              const bIdStr = b._id.toString();
-              const bookChapters = chapters
-                .filter((ch: any) => ch.bookId?.toString() === bIdStr)
-                .sort((a: any, b2: any) => (a.number || 0) - (b2.number || 0))
+              const bId = b._id.toString();
+              const bookOwnChapters = subjectAllChapters
+                .filter((ch: any) => ch.bookId?.toString() === bId)
                 .map((ch: any) => ({
                   id: ch._id.toString(),
                   number: ch.number,
                   title: ch.title,
-                  bookId: bIdStr,
-                  topics: ch.topics || [],
+                  bookId: bId,
+                  startPdfPage: ch.startPdfPage || null,
+                  endPdfPage: ch.endPdfPage || null,
                 }));
+
               return {
-                id: bIdStr,
+                id: bId,
                 title: b.title,
+                board: b.board || '',
                 pdfUrl: b.pdfUrl || '',
-                chapters: bookChapters,
+                isUploaded: true,
+                chapters: bookOwnChapters,
               };
             });
 
           const fallbackBook = {
             id: '',
             title: `${clsName} ${sub.name} Textbook (Standard)`,
+            board: '',
             pdfUrl: sub.bookPdfUrl || '',
-            chapters: [],
+            isUploaded: false,
+            chapters: subjectAllChapters
+              .filter((ch: any) => !ch.bookId)
+              .map((ch: any) => ({
+                id: ch._id.toString(),
+                number: ch.number,
+                title: ch.title,
+                bookId: '',
+                startPdfPage: ch.startPdfPage || null,
+                endPdfPage: ch.endPdfPage || null,
+              })),
           };
 
           const resolvedBooks = subBooks.length > 0 ? subBooks : [fallbackBook];
 
-          // Prefer strictly book-scoped synced chapters when uploaded books exist!
-          const bookScopedChapters = subBooks.flatMap((b) => b.chapters || []);
-          const fallbackSubjectChapters = chapters
-            .filter((ch: any) => ch.subjectId?.toString() === subId)
-            .sort((a: any, b: any) => (a.number || 0) - (b.number || 0))
-            .map((ch: any) => ({
-              id: ch._id.toString(),
-              number: ch.number,
-              title: ch.title,
-              bookId: ch.bookId ? ch.bookId.toString() : '',
-              topics: ch.topics || [],
-            }));
+          // Prefer chapters explicitly linked to an uploaded book; keep legacy fallback if none linked
+          const linkedChapters = subjectAllChapters.filter((ch: any) =>
+            subBooks.some((b: any) => b.id === ch.bookId?.toString()),
+          );
+          const effectiveChapters =
+            linkedChapters.length > 0 ? linkedChapters : subjectAllChapters;
+
+          const subChapters = effectiveChapters.map((ch: any) => ({
+            id: ch._id.toString(),
+            number: ch.number,
+            title: ch.title,
+            bookId: ch.bookId ? ch.bookId.toString() : '',
+            startPdfPage: ch.startPdfPage || null,
+            endPdfPage: ch.endPdfPage || null,
+          }));
 
           return {
             id: subId,
             name: sub.name,
+            hasUploadedBooks: subBooks.length > 0,
             books: resolvedBooks,
-            chapters:
-              bookScopedChapters.length > 0
-                ? bookScopedChapters
-                : fallbackSubjectChapters,
+            chapters: subChapters,
           };
         });
 
@@ -250,6 +323,7 @@ export class PlaylistsService {
         id: clsId,
         name: clsName,
         subtitle: cls.subtitle || '',
+        hasUploadedBooks: clsSubjects.some((s: any) => s.hasUploadedBooks),
         subjects: clsSubjects,
       };
     });
@@ -281,11 +355,11 @@ export class PlaylistsService {
   async createPlaylist(body: any): Promise<any> {
     const className = this.normalizeClassName(body?.className || body?.class);
     const subjectName = String(body?.subjectName || body?.subject || '').trim();
+    const bookIdStr = String(body?.bookId || '').trim();
     const bookName =
       String(body?.bookName || '').trim() ||
       `${className} ${subjectName} Textbook (Standard)`;
-    const linkType: 'complete_playlist' | 'chapter_wise' =
-      body?.linkType === 'chapter_wise' ? 'chapter_wise' : 'complete_playlist';
+    const linkType = this.normalizeLinkType(body?.linkType, 'complete_playlist');
 
     if (!ALLOWED_CLASSES.includes(className)) {
       throw new BadRequestException(
@@ -296,17 +370,30 @@ export class PlaylistsService {
       throw new BadRequestException('Subject is required.');
     }
 
-    const { url: youtubeUrl, mediaId } = this.extractYouTubeMeta(
-      body?.youtubeUrl || body?.playlistUrl,
-      linkType,
-    );
+    let youtubeUrl = '';
+    let mediaId = '';
+    let videoUrl = '';
+    let fileName = '';
+    let cloudinaryPublicId = '';
+
+    if (linkType === 'uploaded_video') {
+      videoUrl = this.validateUploadedVideoUrl(body?.videoUrl);
+      fileName = String(body?.fileName || '').trim();
+      cloudinaryPublicId = String(body?.cloudinaryPublicId || '').trim();
+    } else {
+      const yt = this.extractYouTubeMeta(
+        body?.youtubeUrl || body?.playlistUrl,
+        linkType,
+      );
+      youtubeUrl = yt.url;
+      mediaId = yt.mediaId;
+    }
 
     let chapterId = '';
     let chapterNumber: any = null;
     let chapterName = '';
-    const topic = String(body?.topic || '').trim();
 
-    if (linkType === 'chapter_wise') {
+    if (linkType === 'chapter_wise' || linkType === 'uploaded_video') {
       chapterId = String(body?.chapterId || '').trim();
       chapterNumber =
         body?.chapterNumber !== undefined &&
@@ -326,27 +413,43 @@ export class PlaylistsService {
 
       if (!chapterName) {
         throw new BadRequestException(
-          'Please select a chapter for Chapter-Wise Lecture.',
+          linkType === 'uploaded_video'
+            ? 'Please select a textbook chapter for the uploaded lecture video.'
+            : 'Please select a chapter for Chapter-Wise Lecture.',
         );
       }
+    }
+
+    const topic = String(body?.topic || '').trim();
+    const description = String(body?.description || '').trim();
+
+    if (linkType === 'uploaded_video' && !topic) {
+      throw new BadRequestException(
+        'Please enter the Topic manually for this lecture video.',
+      );
     }
 
     const rawTitle = String(
       body?.lectureTitle || body?.playlistTitle || body?.title || '',
     ).trim();
+
     const finalTitle =
       rawTitle ||
-      (linkType === 'complete_playlist'
-        ? `${className} ${subjectName} Complete Playlist`
-        : `${chapterName} — Lecture`);
+      (linkType === 'uploaded_video'
+        ? topic
+        : linkType === 'complete_playlist'
+          ? `${className} ${subjectName} Complete Playlist`
+          : topic || `${chapterName} — Lecture`);
 
     const uniqueKey = this.buildUniqueKey({
       linkType,
       className,
       subjectName,
       bookName,
+      bookId: bookIdStr,
       chapterName,
       youtubeUrl,
+      videoUrl,
     });
 
     const existing = await this.playlistModel.findOne({ uniqueKey }).lean();
@@ -354,13 +457,15 @@ export class PlaylistsService {
       throw new ConflictException(
         linkType === 'complete_playlist'
           ? `A Complete Subject Playlist already exists for ${className} ${subjectName} (${bookName}). Edit it instead.`
-          : 'This exact YouTube link is already added to this chapter.',
+          : linkType === 'uploaded_video'
+            ? 'This exact video lecture is already saved for this chapter.'
+            : 'This exact YouTube link is already added to this chapter.',
       );
     }
 
     const bookObjectId =
-      body?.bookId && Types.ObjectId.isValid(String(body.bookId))
-        ? new Types.ObjectId(String(body.bookId))
+      bookIdStr && Types.ObjectId.isValid(bookIdStr)
+        ? new Types.ObjectId(bookIdStr)
         : null;
 
     const created = await this.playlistModel.create({
@@ -373,11 +478,15 @@ export class PlaylistsService {
       chapterNumber,
       chapterName,
       topic,
+      description,
       lectureTitle: finalTitle,
       playlistTitle: finalTitle,
       youtubeUrl,
       playlistUrl: youtubeUrl,
       playlistId: mediaId,
+      videoUrl,
+      fileName,
+      cloudinaryPublicId,
       uniqueKey,
       isActive: true,
       isSystemMarker: false,
@@ -387,9 +496,11 @@ export class PlaylistsService {
     return {
       ok: true,
       message:
-        linkType === 'complete_playlist'
-          ? 'Complete Subject Playlist saved successfully!'
-          : 'Chapter-Wise Lecture saved successfully!',
+        linkType === 'uploaded_video'
+          ? 'Recorded lecture video uploaded and saved successfully!'
+          : linkType === 'complete_playlist'
+            ? 'Complete Subject Playlist saved successfully!'
+            : 'Chapter-Wise Lecture saved successfully!',
       playlist: serialized,
     };
   }
@@ -416,25 +527,45 @@ export class PlaylistsService {
         ? String(body.bookName).trim() || doc.bookName
         : doc.bookName;
 
-    const linkType: 'complete_playlist' | 'chapter_wise' =
-      body?.linkType === 'chapter_wise'
-        ? 'chapter_wise'
-        : body?.linkType === 'complete_playlist'
-          ? 'complete_playlist'
-          : doc.linkType === 'chapter_wise'
-            ? 'chapter_wise'
-            : 'complete_playlist';
-
-    const { url: youtubeUrl, mediaId } = this.extractYouTubeMeta(
-      body?.youtubeUrl ?? body?.playlistUrl ?? doc.youtubeUrl ?? doc.playlistUrl,
-      linkType,
+    const existingLinkType = this.normalizeLinkType(
+      doc.linkType,
+      'complete_playlist',
     );
+    const linkType = this.normalizeLinkType(body?.linkType, existingLinkType);
+
+    let youtubeUrl = '';
+    let mediaId = '';
+    let videoUrl = '';
+    let fileName = doc.fileName || '';
+    let cloudinaryPublicId = doc.cloudinaryPublicId || '';
+
+    if (linkType === 'uploaded_video') {
+      videoUrl = this.validateUploadedVideoUrl(
+        body?.videoUrl ?? doc.videoUrl ?? '',
+      );
+      if (body?.fileName !== undefined) {
+        fileName = String(body.fileName || '').trim();
+      }
+      if (body?.cloudinaryPublicId !== undefined) {
+        cloudinaryPublicId = String(body.cloudinaryPublicId || '').trim();
+      }
+    } else {
+      const yt = this.extractYouTubeMeta(
+        body?.youtubeUrl ?? body?.playlistUrl ?? doc.youtubeUrl ?? doc.playlistUrl,
+        linkType,
+      );
+      youtubeUrl = yt.url;
+      mediaId = yt.mediaId;
+      videoUrl = '';
+      fileName = '';
+      cloudinaryPublicId = '';
+    }
 
     let chapterId = '';
     let chapterNumber: any = null;
     let chapterName = '';
 
-    if (linkType === 'chapter_wise') {
+    if (linkType === 'chapter_wise' || linkType === 'uploaded_video') {
       chapterId =
         body?.chapterId !== undefined
           ? String(body.chapterId || '').trim()
@@ -458,9 +589,27 @@ export class PlaylistsService {
 
       if (!chapterName) {
         throw new BadRequestException(
-          'Please select a chapter for Chapter-Wise Lecture.',
+          linkType === 'uploaded_video'
+            ? 'Please select a textbook chapter for the uploaded lecture video.'
+            : 'Please select a chapter for Chapter-Wise Lecture.',
         );
       }
+    }
+
+    const topic =
+      body?.topic !== undefined
+        ? String(body.topic || '').trim()
+        : String(doc.topic || '').trim();
+
+    const description =
+      body?.description !== undefined
+        ? String(body.description || '').trim()
+        : String(doc.description || '').trim();
+
+    if (linkType === 'uploaded_video' && !topic) {
+      throw new BadRequestException(
+        'Please enter the Topic manually for this lecture video.',
+      );
     }
 
     const rawTitle = String(
@@ -471,19 +620,33 @@ export class PlaylistsService {
       doc.playlistTitle ??
       '',
     ).trim();
+
     const finalTitle =
-      rawTitle ||
-      (linkType === 'complete_playlist'
-        ? `${className} ${subjectName} Complete Playlist`
-        : `${chapterName} — Lecture`);
+      (linkType === 'uploaded_video' && body?.topic !== undefined && !body?.lectureTitle
+        ? topic
+        : rawTitle) ||
+      (linkType === 'uploaded_video'
+        ? topic
+        : linkType === 'complete_playlist'
+          ? `${className} ${subjectName} Complete Playlist`
+          : topic || `${chapterName} — Lecture`);
+
+    const resolvedBookIdStr =
+      body?.bookId !== undefined
+        ? String(body.bookId || '').trim()
+        : doc.bookId
+          ? doc.bookId.toString()
+          : '';
 
     const uniqueKey = this.buildUniqueKey({
       linkType,
       className,
       subjectName,
       bookName,
+      bookId: resolvedBookIdStr,
       chapterName,
       youtubeUrl,
+      videoUrl,
     });
 
     const duplicate = await this.playlistModel
@@ -491,7 +654,7 @@ export class PlaylistsService {
       .lean();
     if (duplicate) {
       throw new ConflictException(
-        'Another entry with this exact link/playlist already exists.',
+        'Another entry with this exact video/link already exists.',
       );
     }
 
@@ -499,8 +662,8 @@ export class PlaylistsService {
     doc.subjectName = subjectName;
     if (body?.bookId !== undefined) {
       doc.bookId =
-        body.bookId && Types.ObjectId.isValid(String(body.bookId))
-          ? new Types.ObjectId(String(body.bookId))
+        resolvedBookIdStr && Types.ObjectId.isValid(resolvedBookIdStr)
+          ? new Types.ObjectId(resolvedBookIdStr)
           : null;
     }
     doc.bookName = bookName;
@@ -508,14 +671,16 @@ export class PlaylistsService {
     doc.chapterId = chapterId;
     doc.chapterNumber = chapterNumber;
     doc.chapterName = chapterName;
-    if (body?.topic !== undefined) {
-      doc.topic = String(body.topic || '').trim();
-    }
+    doc.topic = topic;
+    doc.description = description;
     doc.lectureTitle = finalTitle;
     doc.playlistTitle = finalTitle;
     doc.youtubeUrl = youtubeUrl;
     doc.playlistUrl = youtubeUrl;
     doc.playlistId = mediaId;
+    doc.videoUrl = videoUrl;
+    doc.fileName = fileName;
+    doc.cloudinaryPublicId = cloudinaryPublicId;
     doc.uniqueKey = uniqueKey;
 
     await doc.save();
@@ -564,7 +729,7 @@ export class PlaylistsService {
       this.buildAcademicTree(),
       this.playlistModel
         .find(query)
-        .sort({ chapterNumber: 1, createdAt: 1 })
+        .sort({ chapterNumber: 1, createdAt: -1 })
         .lean(),
     ]);
 
@@ -573,11 +738,13 @@ export class PlaylistsService {
       (i) => i.linkType === 'complete_playlist',
     );
     const chapterLectures = items.filter((i) => i.linkType === 'chapter_wise');
+    const uploadedVideos = items.filter((i) => i.linkType === 'uploaded_video');
 
     return {
       classes,
       completePlaylists,
       chapterLectures,
+      uploadedVideos,
       playlists: items,
     };
   }
