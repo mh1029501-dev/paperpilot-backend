@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { AiModule } from '../ai/ai.module';
+import { StudyAssistantModule } from '../study-assistant/study-assistant.module';
 import {
   Book,
   BookSchema,
@@ -37,6 +38,7 @@ import { GeneralAssessmentController } from './general-assessment.controller';
 @Module({
   imports: [
     AiModule,
+    StudyAssistantModule,
     MongooseModule.forFeature([
       { name: Book.name, schema: BookSchema },
       { name: Chapter.name, schema: ChapterSchema },
@@ -58,4 +60,4 @@ import { GeneralAssessmentController } from './general-assessment.controller';
   providers: [TextbookQuizService, GeneralAssessmentService],
   exports: [TextbookQuizService, GeneralAssessmentService],
 })
-export class TextbookQuizModule {}
+export class TextbookQuizModule { }

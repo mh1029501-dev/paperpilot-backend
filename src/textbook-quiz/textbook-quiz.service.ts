@@ -36,20 +36,13 @@ import {
 } from './textbook-quiz.schema';
 import { GeminiService } from '../ai/gemini.service';
 import { classifyLearningLevel } from '../ai/syllabus-paper.service';
-
-interface DetectedChapterRange {
-  number: number;
-  title: string;
-  startPdfPage: number;
-  endPdfPage: number;
-  printedStartPage: number;
-  printedEndPage: number;
-}
+import { TextbookSyncService } from '../study-assistant/textbook-sync.service';
 
 @Injectable()
 export class TextbookQuizService {
   constructor(
     private readonly gemini: GeminiService,
+    private readonly textbookSync: TextbookSyncService,
     @InjectModel(Book.name) private bookModel: Model<BookDocument>,
     @InjectModel(ClassLevel.name) private classModel: Model<ClassLevelDocument>,
     @InjectModel(Subject.name) private subjectModel: Model<SubjectDocument>,
@@ -67,7 +60,7 @@ export class TextbookQuizService {
     private playlistModel: Model<SubjectPlaylistDocument>,
     @InjectModel(StudentProfile.name)
     private profileModel: Model<StudentProfileDocument>,
-  ) {}
+  ) { }
 
   private cosineSimilarity(a: number[], b: number[]): number {
     if (
@@ -165,739 +158,24 @@ export class TextbookQuizService {
     }
   }
 
-  private extractPrintedPageNumber(pageText: string): number | null {
-    const lines = String(pageText || '')
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length === 0) return null;
-
-    const candidates = [
-      lines[0],
-      lines[1],
-      lines[lines.length - 1],
-      lines[lines.length - 2],
-    ].filter(Boolean);
-
-    for (const line of candidates) {
-      const m = line.match(/^(?:page\s*)?(\d{1,3})$/i);
-      if (m) {
-        const num = parseInt(m[1], 10);
-        if (num >= 1 && num <= 600) return num;
-      }
-    }
-    return null;
-  }
-
-  private async updateBookStatus(
-    bookId: string | Types.ObjectId,
-    processingStatus: string,
-    processingProgress: number,
-    processingMessage: string,
-    extra: Record<string, any> = {},
-  ) {
-    await this.bookModel.findByIdAndUpdate(bookId, {
-      $set: {
-        processingStatus,
-        processingProgress,
-        processingMessage,
-        ...extra,
-      },
-    });
-  }
-
-  private async extractAllPdfPages(pdfUrl: string): Promise<{
-    totalPages: number;
-    pages: {
-      pdfPageNumber: number;
-      printedPageNumber: number | null;
-      text: string;
-      isScanned: boolean;
-    }[];
-  }> {
-    const res = await fetch(pdfUrl);
-    if (!res.ok) {
-      throw new Error(
-        `Unable to fetch uploaded textbook PDF (HTTP ${res.status}).`,
-      );
-    }
-    const buffer = Buffer.from(await res.arrayBuffer());
-
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const pdfParse = require('pdf-parse/lib/pdf-parse.js');
-    const extractedPages: {
-      pdfPageNumber: number;
-      printedPageNumber: number | null;
-      text: string;
-      isScanned: boolean;
-    }[] = [];
-
-    let pageCounter = 0;
-    const parsed = await pdfParse(buffer, {
-      pagerender: (pageData: any) =>
-        pageData.getTextContent().then((textContent: any) => {
-          pageCounter += 1;
-          let lastY: number | null = null;
-          let text = '';
-          for (const item of textContent.items || []) {
-            const y = item?.transform?.[5];
-            if (lastY !== null && y !== undefined && Math.abs(y - lastY) > 4) {
-              text += '\n';
-            }
-            text += item.str || '';
-            lastY = y ?? lastY;
-          }
-          const cleaned = text
-            .replace(/[ \t]+/g, ' ')
-            .replace(/\n{3,}/g, '\n\n')
-            .trim();
-
-          extractedPages.push({
-            pdfPageNumber: pageCounter,
-            printedPageNumber: this.extractPrintedPageNumber(cleaned),
-            text: cleaned,
-            isScanned: cleaned.length < 40,
-          });
-          return cleaned;
-        }),
-    });
-
-    const totalPages = Math.max(
-      Number(parsed?.numpages || 0),
-      extractedPages.length,
-    );
-
-    if (extractedPages.length < totalPages) {
-      for (let p = extractedPages.length + 1; p <= totalPages; p++) {
-        extractedPages.push({
-          pdfPageNumber: p,
-          printedPageNumber: null,
-          text: '',
-          isScanned: true,
-        });
-      }
-    }
-
-    return { totalPages, pages: extractedPages };
-  }
-
-  private async detectChaptersWithAi(
-    bookTitle: string,
-    className: string,
-    subjectName: string,
-    pages: {
-      pdfPageNumber: number;
-      printedPageNumber: number | null;
-      text: string;
-      isScanned: boolean;
-    }[],
-    pdfUrl: string,
-  ): Promise<DetectedChapterRange[]> {
-    const totalPages = pages.length;
-    const nonScannedCount = pages.filter((p) => !p.isScanned).length;
-
-    const digestLines = pages.map((p) => {
-      const previewLimit = p.pdfPageNumber <= 12 ? 900 : 280;
-      const snippet = (p.text || '[SCANNED / IMAGE PAGE]')
-        .replace(/\s+/g, ' ')
-        .slice(0, previewLimit);
-      return `[PDF_PAGE ${p.pdfPageNumber} | PRINTED ${p.printedPageNumber ?? '?'}] ${snippet}`;
-    });
-
-    const digestText = digestLines.join('\n').slice(0, 75000);
-
-    const systemInstruction = `You are a precision Pakistani Textbook Structure & Page-Range Detector for PaperPilot AI.
-Your job is to inspect the uploaded textbook PDF and identify EVERY real chapter with its EXACT starting and ending PDF page numbers (1-indexed).
-STRICT RULES:
-- Use ONLY the actual textbook pages provided (do NOT invent chapters).
-- Distinguish between the Table of Contents (front matter) and the ACTUAL chapter body start page!
-- Each chapter's endPdfPage must be right before the next chapter's startPdfPage.
-- Do NOT include Table of Contents, Preface, Glossary, or Answer Key as a chapter.
-- Also provide printedStartPage and printedEndPage.
-- Return STRICT JSON only.`;
-
-    const prompt = `Textbook: "${bookTitle}" (${className} ${subjectName})
-Total PDF Pages: ${totalPages}
-
---- PAGE-BY-PAGE DIGEST ---
-${digestText}
---- END DIGEST ---
-
-Return STRICT JSON:
-{
-  "chapters": [
-    {
-      "number": 1,
-      "title": "Exact chapter title from the uploaded textbook",
-      "startPdfPage": 5,
-      "endPdfPage": 26,
-      "printedStartPage": 1,
-      "printedEndPage": 22
-    }
-  ]
-}`;
-
-    let inlinePdfData: { mimeType: string; base64Data: string } | null = null;
-    if (nonScannedCount < Math.max(3, Math.floor(totalPages * 0.15))) {
-      try {
-        const res = await fetch(pdfUrl);
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.length <= 18 * 1024 * 1024) {
-            inlinePdfData = {
-              mimeType: 'application/pdf',
-              base64Data: buf.toString('base64'),
-            };
-          } else {
-            // If full scanned book > 18MB, send first 12 pages (TOC + Ch 1 start) so Gemini can read the TOC visually
-            const tocSlice = await this.sliceChapterPdfBase64(pdfUrl, 1, 12);
-            if (tocSlice) inlinePdfData = tocSlice.inlineData;
-          }
-        }
-      } catch {
-        // continue with text digest
-      }
-    }
-
-    const aiRes = await this.gemini.generate({
-      prompt,
-      systemInstruction,
-      inlineData: inlinePdfData,
-      expectJson: true,
-      role: 'extraction',
-    });
-
-    const rawList = Array.isArray(aiRes?.chapters) ? aiRes.chapters : [];
-    const cleaned: DetectedChapterRange[] = [];
-
-    for (let i = 0; i < rawList.length; i++) {
-      const item = rawList[i];
-      const num = Number(item?.number) || i + 1;
-      const title = String(item?.title || `Chapter ${num}`).trim();
-      const startPdf = Math.max(
-        1,
-        Math.min(totalPages, Number(item?.startPdfPage) || 1),
-      );
-      const endPdf = Math.max(
-        startPdf,
-        Math.min(totalPages, Number(item?.endPdfPage) || startPdf),
-      );
-      const printedStart = Number(item?.printedStartPage) || startPdf;
-      const printedEnd = Number(item?.printedEndPage) || endPdf;
-
-      cleaned.push({
-        number: num,
-        title,
-        startPdfPage: startPdf,
-        endPdfPage: endPdf,
-        printedStartPage: printedStart,
-        printedEndPage: printedEnd,
-      });
-    }
-
-    cleaned.sort(
-      (a, b) => a.number - b.number || a.startPdfPage - b.startPdfPage,
-    );
-    for (let i = 0; i < cleaned.length - 1; i++) {
-      if (cleaned[i].endPdfPage >= cleaned[i + 1].startPdfPage) {
-        cleaned[i].endPdfPage = Math.max(
-          cleaned[i].startPdfPage,
-          cleaned[i + 1].startPdfPage - 1,
-        );
-      }
-    }
-
-    return cleaned;
-  }
-
+  // ============================================================================
+  // UNIFIED TEXTBOOK SYNC DELEGATION (SINGLE SOURCE OF TRUTH FOR ALL MODULES)
+  // ============================================================================
   async processBookStructure(bookId: string): Promise<any> {
-    if (!Types.ObjectId.isValid(bookId)) {
-      throw new BadRequestException('Invalid book ID.');
-    }
-
-    const book: any = await this.bookModel
-      .findById(bookId)
-      .populate('classId', 'name')
-      .populate('subjectId', 'name');
-    if (!book) throw new NotFoundException('Uploaded textbook not found.');
-
-    const className = book.classId?.name || 'Class 9';
-    const subjectName = book.subjectId?.name || 'Physics';
-
-    try {
-      await this.updateBookStatus(
-        book._id,
-        'EXTRACTING_PAGES',
-        10,
-        'Downloading PDF and extracting every textbook page...',
-        { extractionError: '' },
-      );
-
-      const { totalPages, pages } = await this.extractAllPdfPages(book.pdfUrl);
-      if (totalPages === 0 || pages.length === 0) {
-        throw new Error('Uploaded PDF has 0 readable pages.');
-      }
-
-      const bulkOps = pages.map((p) => ({
-        updateOne: {
-          filter: { bookId: book._id, pdfPageNumber: p.pdfPageNumber },
-          update: {
-            $set: {
-              bookId: book._id,
-              pdfPageNumber: p.pdfPageNumber,
-              printedPageNumber: p.printedPageNumber,
-              text: p.text,
-              isScanned: p.isScanned,
-              ocrCompleted: !p.isScanned,
-            },
-          },
-          upsert: true,
-        },
-      }));
-      await this.pageModel.bulkWrite(bulkOps);
-
-      await this.updateBookStatus(
-        book._id,
-        'DETECTING_CHAPTERS',
-        30,
-        `Extracted ${totalPages} pages. Detecting exact chapters and PDF page ranges with AI...`,
-        { totalPages },
-      );
-
-      const detectedChapters = await this.detectChaptersWithAi(
-        book.title,
-        className,
-        subjectName,
-        pages,
-        book.pdfUrl,
-      );
-
-      if (detectedChapters.length === 0) {
-        throw new Error(
-          'Could not automatically detect chapter boundaries from this PDF. Please verify the PDF or add chapters manually.',
-        );
-      }
-
-      const savedChapters: any[] = [];
-      for (const det of detectedChapters) {
-        const chapterPages = pages.filter(
-          (p) =>
-            p.pdfPageNumber >= det.startPdfPage &&
-            p.pdfPageNumber <= det.endPdfPage,
-        );
-        const combinedRawText = chapterPages
-          .map((p) => `[PDF Page ${p.pdfPageNumber}]\n${p.text}`)
-          .join('\n\n')
-          .slice(0, 80000);
-
-        const totalChapterPages = Math.max(
-          1,
-          det.endPdfPage - det.startPdfPage + 1,
-        );
-        const pageRangeLabel = `PDF p.${det.startPdfPage}–${det.endPdfPage} (Book p.${det.printedStartPage}–${det.printedEndPage})`;
-
-        const saved = await this.chapterModel.findOneAndUpdate(
-          {
-            subjectId: book.subjectId._id || book.subjectId,
-            number: det.number,
-          },
-          {
-            $set: {
-              number: det.number,
-              title: det.title,
-              subjectId: book.subjectId._id || book.subjectId,
-              bookId: book._id,
-              rawText: combinedRawText,
-              pageRange: pageRangeLabel,
-              startPdfPage: det.startPdfPage,
-              endPdfPage: det.endPdfPage,
-              printedStartPage: det.printedStartPage,
-              printedEndPage: det.printedEndPage,
-              totalChapterPages,
-              topicsExtracted: false,
-            },
-          },
-          { new: true, upsert: true },
-        );
-
-        await this.pageModel.updateMany(
-          {
-            bookId: book._id,
-            pdfPageNumber: { $gte: det.startPdfPage, $lte: det.endPdfPage },
-          },
-          { $set: { chapterId: saved._id } },
-        );
-
-        savedChapters.push(saved);
-      }
-
-      await this.updateBookStatus(
-        book._id,
-        'EXTRACTING_TOPICS',
-        45,
-        `Detected ${savedChapters.length} chapters across ${totalPages} pages. Ready to extract topics & embeddings.`,
-        {
-          totalPages,
-          totalChapters: savedChapters.length,
-          extractionStatus: 'EXTRACTED',
-          extractionError: '',
-        },
-      );
-
-      return {
-        ok: true,
-        bookId: book._id.toString(),
-        totalPages,
-        totalChapters: savedChapters.length,
-        chapters: savedChapters.map((c) => ({
-          id: c._id.toString(),
-          number: c.number,
-          title: c.title,
-          startPdfPage: c.startPdfPage,
-          endPdfPage: c.endPdfPage,
-          printedStartPage: c.printedStartPage,
-          printedEndPage: c.printedEndPage,
-          totalChapterPages: c.totalChapterPages,
-          topicsExtracted: Boolean(c.topicsExtracted),
-        })),
-      };
-    } catch (err: any) {
-      await this.updateBookStatus(
-        book._id,
-        'FAILED',
-        0,
-        err?.message || 'Textbook processing failed.',
-        {
-          extractionStatus: 'FAILED',
-          extractionError: err?.message || 'Textbook processing failed.',
-        },
-      );
-      throw new BadRequestException(
-        err?.message || 'Textbook processing failed.',
-      );
-    }
+    return this.textbookSync.syncBookFromUploadedPdf(bookId);
   }
 
-  // Deep Chapter Extraction + Multimodal Vision OCR for Scanned PDFs + Embeddings
   async processChapterTopicsAndEmbeddings(
     bookId: string,
     chapterId: string,
   ): Promise<any> {
-    if (!Types.ObjectId.isValid(bookId) || !Types.ObjectId.isValid(chapterId)) {
-      throw new BadRequestException('Invalid bookId or chapterId.');
-    }
-
-    const [book, chapter] = await Promise.all([
-      this.bookModel
-        .findById(bookId)
-        .populate('classId', 'name')
-        .populate('subjectId', 'name')
-        .lean(),
-      this.chapterModel.findById(chapterId),
-    ]);
-
-    if (!book) throw new NotFoundException('Book not found.');
-    if (!chapter) throw new NotFoundException('Chapter not found.');
-
-    const b: any = book;
-    const className = b.classId?.name || 'Class 9';
-    const subjectName = b.subjectId?.name || 'Physics';
-
-    const startPage = Math.max(1, Number(chapter.startPdfPage) || 1);
-    const endPage = Math.max(
-      startPage,
-      Number(chapter.endPdfPage) || startPage,
-    );
-
-    const chapterPages = await this.pageModel
-      .find({
-        bookId: b._id,
-        pdfPageNumber: { $gte: startPage, $lte: endPage },
-      })
-      .sort({ pdfPageNumber: 1 })
-      .lean();
-
-    const totalTextLen = chapterPages.reduce(
-      (sum, p: any) => sum + (p.text || '').trim().length,
-      0,
-    );
-    const needsVisualOcr =
-      totalTextLen < Math.max(600, chapterPages.length * 90);
-
-    let chapterPdfSlice: {
-      inlineData: { mimeType: string; base64Data: string };
-      actualStart: number;
-      actualEnd: number;
-    } | null = null;
-
-    if (needsVisualOcr && b.pdfUrl) {
-      chapterPdfSlice = await this.sliceChapterPdfBase64(
-        b.pdfUrl,
-        startPage,
-        endPage,
-      );
-    }
-
-    const pageBlocks = chapterPages
-      .map(
-        (p: any) =>
-          `=== PDF_PAGE ${p.pdfPageNumber} (Printed ${p.printedPageNumber ?? p.pdfPageNumber}) ===\n${p.text || '[SCANNED PAGE — READ VISUALLY FROM ATTACHED CHAPTER PDF]'}`,
-      )
-      .join('\n\n');
-
-    const chapterTextForAi = (pageBlocks || chapter.rawText || '').slice(
-      0,
-      46000,
-    );
-
-    const systemInstruction = `You are an expert Pakistani Textbook Vision OCR & Curriculum Extractor for PaperPilot AI (${className} ${subjectName}).
-${
-  chapterPdfSlice
-    ? `IMPORTANT: The attached PDF contains the EXACT scanned original pages of Chapter ${chapter.number} (from original book PDF page ${chapterPdfSlice.actualStart} to ${chapterPdfSlice.actualEnd}).
-Note that page 1 of the attached PDF slice corresponds to original PDF page ${chapterPdfSlice.actualStart}, page 2 corresponds to original PDF page ${chapterPdfSlice.actualStart + 1}, etc.
-Visually read EVERY scanned page, heading, definition, formula, diagram, table, worked example, numerical, and exercise question directly from the attached PDF!`
-    : 'Read every provided textbook page thoroughly.'
-}
-CRITICAL MANDATES:
-- Break this chapter into EVERY SINGLE major heading / topic that actually appears in the chapter (aim for 6 to 14 distinct topics PLUS an "Exercises & Numericals" topic at the end).
-- NEVER collapse the whole chapter into 1 single topic!
-- Use clean, natural topic titles (e.g., "Physical and Non-Physical Quantities", "Base and Derived Physical Quantities", "International System of Units", "Scientific Notation", "Measuring Instruments", etc. — without requiring students to memorize section numbers).
-- For every topic, extract rich original textbook content, exact definitions, formulas/equations, solved examples, numericals, diagrams/tables, and exercises with accurate original PDF page numbers in [${startPage}, ${endPage}].
-- Return STRICT JSON only.`;
-
-    const prompt = `Textbook: "${b.title}" (${className} ${subjectName})
-Chapter ${chapter.number}: ${chapter.title}
-Original PDF Page Range: ${startPage} to ${endPage}
-
-${
-  chapterPdfSlice
-    ? 'Visually read the attached scanned Chapter PDF pages carefully (page 1 of attachment = original PDF page ' +
-      chapterPdfSlice.actualStart +
-      ').'
-    : `--- ACTUAL TEXTBOOK CHAPTER PAGES ---\n${chapterTextForAi}\n--- END OF CHAPTER PAGES ---`
-}
-
-Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
-{
-  "overview": "2-3 sentence summary grounded strictly in this chapter",
-  "topics": [
-    {
-      "topicName": "Clean Exact Topic Title (e.g. Physical and Non-Physical Quantities)",
-      "subtopics": ["Subheading A", "Subheading B"],
-      "startPdfPage": ${startPage},
-      "endPdfPage": ${Math.min(endPage, startPage + 2)},
-      "content": "Detailed textbook concepts, facts, and original wording from these pages (150-300 words)",
-      "definitions": [
-        { "term": "Exact term", "definition": "Exact textbook definition", "pdfPage": ${startPage} }
-      ],
-      "formulas": [
-        { "name": "Formula name", "formula": "Exact formula/equation & units", "pdfPage": ${startPage} }
-      ],
-      "examples": ["Worked example from these pages"],
-      "numericals": ["Numerical problem from these pages"],
-      "exercises": ["Exercise MCQ / Short / Long question from these pages"],
-      "diagramsAndTables": ["Important diagram, instrument, or table on these pages"]
-    }
-  ]
-}`;
-
-    const aiExtracted = await this.gemini.generate({
-      prompt,
-      systemInstruction,
-      inlineData: chapterPdfSlice ? chapterPdfSlice.inlineData : null,
-      expectJson: true,
-      role: 'primary',
-    });
-
-    const rawTopics = Array.isArray(aiExtracted?.topics)
-      ? aiExtracted.topics
-      : [];
-    if (rawTopics.length === 0) {
-      throw new BadRequestException(
-        `No topics could be extracted for Chapter ${chapter.number}: ${chapter.title}.`,
-      );
-    }
-
-    await this.topicModel.deleteMany({ chapterId: chapter._id });
-
-    const createdTopics: any[] = [];
-    for (let idx = 0; idx < rawTopics.length; idx++) {
-      const t = rawTopics[idx];
-      // Strip leading numbering like "1.1 " so topic names are clean & natural
-      const topicName = String(t?.topicName || `Topic ${idx + 1}`)
-        .replace(/^\d+(\.\d+)*\s*[:.\-)]?\s*/, '')
-        .trim();
-      const tStart = Math.max(
-        startPage,
-        Math.min(endPage, Number(t?.startPdfPage) || startPage),
-      );
-      const tEnd = Math.max(
-        tStart,
-        Math.min(endPage, Number(t?.endPdfPage) || tStart),
-      );
-
-      const definitions = Array.isArray(t?.definitions)
-        ? t.definitions.map((d: any) => ({
-            term: String(d?.term || '').trim(),
-            definition: String(d?.definition || '').trim(),
-            pdfPage: Number(d?.pdfPage) || tStart,
-          }))
-        : [];
-      const formulas = Array.isArray(t?.formulas)
-        ? t.formulas.map((f: any) => ({
-            name: String(f?.name || '').trim(),
-            formula: String(f?.formula || '').trim(),
-            pdfPage: Number(f?.pdfPage) || tStart,
-          }))
-        : [];
-      const subtopics = Array.isArray(t?.subtopics)
-        ? t.subtopics.map(String)
-        : [];
-      const examples = Array.isArray(t?.examples) ? t.examples.map(String) : [];
-      const numericals = Array.isArray(t?.numericals)
-        ? t.numericals.map(String)
-        : [];
-      const exercises = Array.isArray(t?.exercises)
-        ? t.exercises.map(String)
-        : [];
-      const diagramsAndTables = Array.isArray(t?.diagramsAndTables)
-        ? t.diagramsAndTables.map(String)
-        : [];
-      const content = String(t?.content || '').trim();
-
-      let embedding: number[] = [];
-      try {
-        const embedInput = [
-          `${className} ${subjectName} — Chapter ${chapter.number}: ${chapter.title}`,
-          `Topic: ${topicName}`,
-          subtopics.length ? `Subtopics: ${subtopics.join(', ')}` : '',
-          content,
-          definitions.map((d: any) => `${d.term}: ${d.definition}`).join('; '),
-          formulas.map((f: any) => `${f.name}: ${f.formula}`).join('; '),
-          numericals.join(' | '),
-          exercises.join(' | '),
-        ]
-          .filter(Boolean)
-          .join('\n');
-
-        embedding = await this.gemini.embedText(embedInput);
-      } catch {
-        embedding = [];
-      }
-
-      const doc = await this.topicModel.create({
-        bookId: b._id,
-        chapterId: chapter._id,
-        order: idx + 1,
-        topicName,
-        subtopics,
-        startPdfPage: tStart,
-        endPdfPage: tEnd,
-        content,
-        definitions,
-        formulas,
-        examples,
-        numericals,
-        exercises,
-        diagramsAndTables,
-        questionReferences: exercises.slice(0, 10),
-        embedding,
-      });
-
-      createdTopics.push(doc);
-    }
-
-    // Also store OCR'd topic text back onto chapter.rawText & scanned TextbookPage docs so future quiz calls are super fast!
-    if (needsVisualOcr && createdTopics.length > 0) {
-      const synthesizedOcrText = createdTopics
-        .map(
-          (t) =>
-            `[PDF Pages ${t.startPdfPage}–${t.endPdfPage}] ${t.topicName}\n${t.content}\n${(t.definitions || []).map((d: any) => `${d.term}: ${d.definition}`).join('\n')}\n${(t.formulas || []).map((f: any) => `${f.name}: ${f.formula}`).join('\n')}`,
-        )
-        .join('\n\n')
-        .slice(0, 80000);
-      chapter.rawText = synthesizedOcrText;
-
-      for (const t of createdTopics) {
-        await this.pageModel.updateMany(
-          {
-            bookId: b._id,
-            pdfPageNumber: { $gte: t.startPdfPage, $lte: t.endPdfPage },
-            isScanned: true,
-          },
-          {
-            $set: {
-              ocrCompleted: true,
-              text: `${t.topicName}\n${t.content}`.slice(0, 8000),
-            },
-          },
-        );
-      }
-    }
-
-    chapter.overview =
-      typeof aiExtracted?.overview === 'string' && aiExtracted.overview.trim()
-        ? aiExtracted.overview.trim()
-        : chapter.overview;
-    chapter.topics = createdTopics.map((t) => t.topicName);
-    chapter.importantTopics = createdTopics.slice(0, 6).map((t) => t.topicName);
-    chapter.topicsExtracted = true;
-    await chapter.save();
-
-    const allBookChapters = await this.chapterModel
-      .find({ bookId: b._id })
-      .select('topicsExtracted')
-      .lean();
-    const doneCount = allBookChapters.filter(
-      (c: any) => c.topicsExtracted,
-    ).length;
-    const totalCount = Math.max(1, allBookChapters.length);
-    const allDone = doneCount >= totalCount;
-    const progress = allDone
-      ? 100
-      : Math.min(95, 45 + Math.round((doneCount / totalCount) * 50));
-
-    await this.updateBookStatus(
-      b._id,
-      allDone ? 'COMPLETED' : 'GENERATING_EMBEDDINGS',
-      progress,
-      allDone
-        ? `All ${totalCount} chapters, topics, and embeddings processed successfully!`
-        : `Processed ${doneCount} of ${totalCount} chapters...`,
-      allDone
-        ? {
-            embeddingsReady: true,
-            processedAt: new Date(),
-            extractionStatus: 'EXTRACTED',
-            extractionError: '',
-          }
-        : {},
-    );
-
-    return {
-      ok: true,
-      ocrUsed: Boolean(chapterPdfSlice),
-      chapterId: chapter._id.toString(),
-      chapterNumber: chapter.number,
-      chapterTitle: chapter.title,
-      topicsCount: createdTopics.length,
-      embeddingsGenerated: createdTopics.filter((t) => t.embedding?.length > 0)
-        .length,
-      bookProcessingStatus: allDone ? 'COMPLETED' : 'GENERATING_EMBEDDINGS',
-      bookProcessingProgress: progress,
-      topics: createdTopics.map((t) => ({
-        id: t._id.toString(),
-        topicName: t.topicName,
-        subtopics: t.subtopics,
-        startPdfPage: t.startPdfPage,
-        endPdfPage: t.endPdfPage,
-      })),
-    };
+    return this.textbookSync.syncChapterDeepIndex(bookId, chapterId);
   }
 
   async updateChapterPageRange(
     chapterId: string,
     body: {
+      number?: number;
       title?: string;
       startPdfPage: number;
       endPdfPage: number;
@@ -905,70 +183,7 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
       printedEndPage?: number;
     },
   ): Promise<any> {
-    if (!Types.ObjectId.isValid(chapterId)) {
-      throw new BadRequestException('Invalid chapter ID.');
-    }
-
-    const chapter = await this.chapterModel.findById(chapterId);
-    if (!chapter) throw new NotFoundException('Chapter not found.');
-
-    const startPdf = Math.max(1, Number(body.startPdfPage));
-    const endPdf = Math.max(startPdf, Number(body.endPdfPage));
-    const printedStart = Number(body.printedStartPage) || startPdf;
-    const printedEnd = Number(body.printedEndPage) || endPdf;
-
-    if (body.title?.trim()) {
-      chapter.title = body.title.trim();
-    }
-    chapter.startPdfPage = startPdf;
-    chapter.endPdfPage = endPdf;
-    chapter.printedStartPage = printedStart;
-    chapter.printedEndPage = printedEnd;
-    chapter.totalChapterPages = Math.max(1, endPdf - startPdf + 1);
-    chapter.pageRange = `PDF p.${startPdf}–${endPdf} (Book p.${printedStart}–${printedEnd})`;
-    chapter.pageRangeVerified = true;
-
-    if (chapter.bookId) {
-      const pages = await this.pageModel
-        .find({
-          bookId: chapter.bookId,
-          pdfPageNumber: { $gte: startPdf, $lte: endPdf },
-        })
-        .sort({ pdfPageNumber: 1 })
-        .lean();
-
-      chapter.rawText = pages
-        .map((p: any) => `[PDF Page ${p.pdfPageNumber}]\n${p.text}`)
-        .join('\n\n')
-        .slice(0, 80000);
-
-      await this.pageModel.updateMany(
-        {
-          bookId: chapter.bookId,
-          pdfPageNumber: { $gte: startPdf, $lte: endPdf },
-        },
-        { $set: { chapterId: chapter._id } },
-      );
-    }
-
-    await chapter.save();
-
-    return {
-      ok: true,
-      message:
-        'Chapter page range updated successfully. Re-extract topics if needed.',
-      chapter: {
-        id: chapter._id.toString(),
-        number: chapter.number,
-        title: chapter.title,
-        startPdfPage: chapter.startPdfPage,
-        endPdfPage: chapter.endPdfPage,
-        printedStartPage: chapter.printedStartPage,
-        printedEndPage: chapter.printedEndPage,
-        totalChapterPages: chapter.totalChapterPages,
-        pageRangeVerified: chapter.pageRangeVerified,
-      },
-    };
+    return this.textbookSync.updateChapterMapping(chapterId, body);
   }
 
   async getAdminBookProcessingStatus(bookId: string): Promise<any> {
@@ -1027,160 +242,14 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
     };
   }
 
+  // Dynamic Class 9–12 catalog showing ONLY actual uploaded textbooks
   async getStudentCatalog(userId: string): Promise<any> {
-    const [books, profile, topicBookCounts] = await Promise.all([
-      this.bookModel
-        .find({ isPublished: true })
-        .populate('classId', 'name order subtitle')
-        .populate('subjectId', 'name description')
-        .sort({ createdAt: -1 })
-        .lean(),
-      this.profileModel.findOne({ userId }).lean(),
-      this.topicModel.aggregate([
-        { $group: { _id: '$bookId', count: { $sum: 1 } } },
-      ]),
-    ]);
-
-    const topicCountByBook = new Map<string, number>();
-    for (const row of topicBookCounts) {
-      topicCountByBook.set(String(row._id), row.count);
-    }
-
-    const classMap = new Map<
-      string,
-      {
-        classId: string;
-        className: string;
-        order: number;
-        subjects: Map<string, any>;
-      }
-    >();
-
-    const baseClasses = await this.classModel
-      .find({ isActive: true, name: { $in: ['Class 9', 'Class 10'] } })
-      .sort({ order: 1 })
-      .lean();
-
-    for (const c of baseClasses as any[]) {
-      classMap.set(c.name, {
-        classId: c._id.toString(),
-        className: c.name,
-        order: c.order || 1,
-        subjects: new Map(),
-      });
-    }
-
-    for (const b of books as any[]) {
-      const clsName = b.classId?.name;
-      const subjName = b.subjectId?.name;
-      if (!clsName || !subjName) continue;
-
-      if (!classMap.has(clsName)) {
-        classMap.set(clsName, {
-          classId: b.classId._id.toString(),
-          className: clsName,
-          order: b.classId.order || 99,
-          subjects: new Map(),
-        });
-      }
-
-      const clsEntry = classMap.get(clsName)!;
-      const hasExtractedTopics =
-        (topicCountByBook.get(b._id.toString()) || 0) > 0;
-      const isReady = b.processingStatus === 'COMPLETED' || hasExtractedTopics;
-
-      const existing = clsEntry.subjects.get(subjName);
-      if (!existing || (isReady && !existing.isReadyForQuiz)) {
-        clsEntry.subjects.set(subjName, {
-          subjectId: b.subjectId._id.toString(),
-          subjectName: subjName,
-          bookId: b._id.toString(),
-          bookTitle: b.title,
-          totalPages: b.totalPages || 0,
-          totalChapters: b.totalChapters || 0,
-          processingStatus: b.processingStatus || 'UPLOADED',
-          processingProgress: b.processingProgress || 0,
-          isReadyForQuiz: isReady,
-        });
-      }
-    }
-
-    const classes = Array.from(classMap.values())
-      .sort((a, b) => a.order - b.order)
-      .map((c) => ({
-        classId: c.classId,
-        className: c.className,
-        subjects: Array.from(c.subjects.values()).sort((a, b) =>
-          a.subjectName.localeCompare(b.subjectName),
-        ),
-      }));
-
-    return {
-      defaultClassName: profile?.className || 'Class 9',
-      classes,
-      aiModels: this.gemini.getModelConfig(),
-    };
+    return this.textbookSync.getUnifiedCatalog(userId);
   }
 
+  // Returns ONLY the synced real chapters for this specific uploaded book
   async getBookChaptersForStudent(bookId: string): Promise<any> {
-    if (!Types.ObjectId.isValid(bookId)) {
-      throw new BadRequestException('Invalid book ID.');
-    }
-
-    const book: any = await this.bookModel
-      .findOne({ _id: bookId, isPublished: true })
-      .populate('classId', 'name')
-      .populate('subjectId', 'name')
-      .lean();
-    if (!book) throw new NotFoundException('Uploaded textbook not found.');
-
-    const chapters = await this.chapterModel
-      .find({ bookId: book._id, startPdfPage: { $gt: 0 } })
-      .sort({ number: 1 })
-      .lean();
-
-    const topicCounts = await this.topicModel.aggregate([
-      { $match: { bookId: book._id } },
-      { $group: { _id: '$chapterId', count: { $sum: 1 } } },
-    ]);
-    const countMap = new Map<string, number>();
-    let totalTopicsInBook = 0;
-    for (const tc of topicCounts) {
-      countMap.set(String(tc._id), tc.count);
-      totalTopicsInBook += tc.count;
-    }
-
-    return {
-      book: {
-        id: book._id.toString(),
-        title: book.title,
-        className: book.classId?.name || '',
-        subjectName: book.subjectId?.name || '',
-        totalPages: book.totalPages || 0,
-        processingStatus: book.processingStatus || 'UPLOADED',
-        processingProgress: book.processingProgress || 0,
-        processingMessage: book.processingMessage || '',
-        isReadyForQuiz:
-          book.processingStatus === 'COMPLETED' || totalTopicsInBook > 0,
-      },
-      chapters: chapters.map((ch: any) => ({
-        id: ch._id.toString(),
-        number: ch.number,
-        title: ch.title,
-        overview: ch.overview || '',
-        startPdfPage: ch.startPdfPage || 1,
-        endPdfPage: ch.endPdfPage || ch.startPdfPage || 1,
-        printedStartPage: ch.printedStartPage || ch.startPdfPage || 1,
-        printedEndPage: ch.printedEndPage || ch.endPdfPage || 1,
-        totalChapterPages:
-          ch.totalChapterPages ||
-          Math.max(1, (ch.endPdfPage || 1) - (ch.startPdfPage || 1) + 1),
-        topicsCount: countMap.get(ch._id.toString()) || 0,
-        topicsExtracted:
-          Boolean(ch.topicsExtracted) ||
-          (countMap.get(ch._id.toString()) || 0) > 0,
-      })),
-    };
+    return this.textbookSync.getUnifiedBookChapters(bookId);
   }
 
   async getChapterDetailsForStudent(
@@ -1201,7 +270,7 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
       this.chapterModel.findById(chapterId).lean(),
       this.topicModel
         .find({ chapterId: new Types.ObjectId(chapterId) })
-        .sort({ order: 1 })
+        .sort({ orderIndex: 1, order: 1 })
         .select('-embedding')
         .lean(),
       this.quizModel
@@ -1219,6 +288,14 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
 
     const b: any = book;
     const ch: any = chapter;
+
+    // Enforce strict book-chapter isolation
+    if (ch.bookId && ch.bookId.toString() !== b._id.toString()) {
+      throw new BadRequestException(
+        'Selected chapter does not belong to this uploaded textbook.',
+      );
+    }
+
     const chapterReady = topics.length > 0 || (ch.startPdfPage || 0) > 0;
 
     return {
@@ -1245,9 +322,9 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
           Math.max(1, (ch.endPdfPage || 1) - (ch.startPdfPage || 1) + 1),
         isReadyForQuiz: chapterReady,
       },
-      topics: topics.map((t: any) => ({
+      topics: topics.map((t: any, idx: number) => ({
         id: t._id.toString(),
-        order: t.order,
+        order: t.orderIndex ?? t.order ?? idx + 1,
         topicName: t.topicName,
         subtopics: t.subtopics || [],
         startPdfPage: t.startPdfPage || ch.startPdfPage || 1,
@@ -1255,8 +332,8 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
         definitionsCount: (t.definitions || []).length,
         formulasCount: (t.formulas || []).length,
         examplesCount: (t.examples || []).length,
-        numericalsCount: (t.numericals || []).length,
-        exercisesCount: (t.exercises || []).length,
+        numericalsCount: (t.numericalConcepts || t.numericals || []).length,
+        exercisesCount: (t.exerciseQuestions || t.exercises || []).length,
       })),
       previousAttempts: previousAttempts.map((a: any) => ({
         id: a._id.toString(),
@@ -1322,7 +399,7 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
         this.chapterModel.findById(body.chapterId).lean(),
         this.topicModel
           .find({ chapterId: new Types.ObjectId(body.chapterId) })
-          .sort({ order: 1 })
+          .sort({ orderIndex: 1, order: 1 })
           .lean(),
         this.quizModel
           .find({
@@ -1340,6 +417,13 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
 
     const b: any = book;
     const ch: any = chapter;
+
+    // Enforce strict book-chapter isolation
+    if (ch.bookId && ch.bookId.toString() !== b._id.toString()) {
+      throw new BadRequestException(
+        'Selected chapter does not belong to this uploaded textbook.',
+      );
+    }
 
     const minPage = Math.max(1, Number(ch.startPdfPage) || 1);
     const maxPage = Math.max(minPage, Number(ch.endPdfPage) || minPage);
@@ -1378,8 +462,9 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
       const promptWords = promptNorm.split(' ').filter((w) => w.length >= 4);
 
       for (const t of allChapterTopics as any[]) {
+        const topicBody = String(t.summary || t.content || t.rawExcerpt || '');
         const combinedTopicText = this.normalizeText(
-          `${t.topicName} ${(t.subtopics || []).join(' ')} ${(t.content || '').slice(0, 500)}`,
+          `${t.topicName} ${(t.subtopics || []).join(' ')} ${topicBody.slice(0, 500)}`,
         );
         const topicWords = combinedTopicText
           .split(' ')
@@ -1469,11 +554,12 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
         0,
       ) +
       finalTopics.reduce(
-        (sum, t: any) => sum + (t.content || '').trim().length,
+        (sum, t: any) =>
+          sum + String(t.summary || t.content || t.rawExcerpt || '').trim().length,
         0,
       );
 
-    // CRITICAL FOR SCANNED PDFs (like PCTB Physics 9):
+    // CRITICAL FOR SCANNED PDFs (like PCTB Physics 9 / Computer Science 10):
     // If extracted text is sparse/blank, slice the ACTUAL chapter PDF pages and pass directly to Gemini Multimodal!
     let chapterPdfSlice: {
       inlineData: { mimeType: string; base64Data: string };
@@ -1500,24 +586,41 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
 
     const structuredTopicsBlock = finalTopics
       .map((t: any) => {
+        const topicText = String(t.summary || t.content || t.rawExcerpt || '').trim();
+        const numericalsList = t.numericalConcepts || t.numericals || [];
+        const exercisesList = t.exerciseQuestions || t.exercises || [];
+        const formulasList = Array.isArray(t.formulas)
+          ? t.formulas.map((f: any) =>
+            typeof f === 'string'
+              ? `- ${f}`
+              : `- ${f.name || 'Formula'}: ${f.formula || ''} (p.${f.pdfPage || t.startPdfPage})`,
+          )
+          : [];
+        const defsList = Array.isArray(t.definitions)
+          ? t.definitions.map((d: any) =>
+            typeof d === 'string'
+              ? `- ${d}`
+              : `- ${d.term || ''}: ${d.definition || ''} (p.${d.pdfPage || t.startPdfPage})`,
+          )
+          : [];
+
         const lines = [
           `### TOPIC: ${t.topicName} (PDF Pages ${t.startPdfPage}–${t.endPdfPage})`,
           t.subtopics?.length ? `Subtopics: ${t.subtopics.join(', ')}` : '',
-          t.content ? `Textbook Content: ${t.content}` : '',
-          t.definitions?.length
-            ? `Definitions:\n${t.definitions.map((d: any) => `- ${d.term}: ${d.definition} (p.${d.pdfPage || t.startPdfPage})`).join('\n')}`
+          topicText ? `Textbook Content: ${topicText}` : '',
+          t.keyConcepts?.length
+            ? `Key Concepts:\n- ${t.keyConcepts.join('\n- ')}`
             : '',
-          t.formulas?.length
-            ? `Formulas:\n${t.formulas.map((f: any) => `- ${f.name}: ${f.formula} (p.${f.pdfPage || t.startPdfPage})`).join('\n')}`
-            : '',
+          defsList.length ? `Definitions:\n${defsList.join('\n')}` : '',
+          formulasList.length ? `Formulas:\n${formulasList.join('\n')}` : '',
           t.examples?.length
             ? `Solved Examples:\n- ${t.examples.join('\n- ')}`
             : '',
-          t.numericals?.length
-            ? `Numericals:\n- ${t.numericals.join('\n- ')}`
+          numericalsList.length
+            ? `Numericals:\n- ${numericalsList.join('\n- ')}`
             : '',
-          t.exercises?.length
-            ? `Exercises:\n- ${t.exercises.join('\n- ')}`
+          exercisesList.length
+            ? `Exercises:\n- ${exercisesList.join('\n- ')}`
             : '',
           t.diagramsAndTables?.length
             ? `Diagrams & Tables:\n- ${t.diagramsAndTables.join('\n- ')}`
@@ -1537,15 +640,14 @@ Return STRICT JSON with EVERY distinct topic in this chapter (6 to 14 topics):
       difficulty === 'Easy'
         ? 'EASY: Focus on basic textbook definitions, fundamental concepts, units, simple factual recall, and straightforward textbook MCQs.'
         : difficulty === 'Hard'
-        ? 'HARD: Focus on advanced conceptual reasoning, challenging multi-step numerical problems, formula manipulation, application-based scenarios, and synthesis across selected topics.'
-        : 'MEDIUM: Focus on conceptual understanding, application-based questions, standard formulas, worked examples, and moderate numerical problems from the textbook.';
+          ? 'HARD: Focus on advanced conceptual reasoning, challenging multi-step numerical problems, formula manipulation, application-based scenarios, and synthesis across selected topics.'
+          : 'MEDIUM: Focus on conceptual understanding, application-based questions, standard formulas, worked examples, and moderate numerical problems from the textbook.';
 
     const systemInstruction = `You are PaperPilot AI's Textbook-Grounded Quiz Engine for Pakistani Board Students (${className} ${subjectName}).
-${
-  chapterPdfSlice
-    ? `IMPORTANT MULTIMODAL SOURCE: The attached PDF contains the ACTUAL original scanned textbook pages of Chapter ${ch.number}: ${ch.title} (original PDF pages ${chapterPdfSlice.actualStart} to ${chapterPdfSlice.actualEnd}, where page 1 of the attached PDF = original PDF page ${chapterPdfSlice.actualStart}). Read the attached textbook pages visually to find EVERY topic, heading, definition, formula, diagram, example, numerical, and exercise!`
-    : ''
-}
+${chapterPdfSlice
+        ? `IMPORTANT MULTIMODAL SOURCE: The attached PDF contains the ACTUAL original scanned textbook pages of Chapter ${ch.number}: ${ch.title} (original PDF pages ${chapterPdfSlice.actualStart} to ${chapterPdfSlice.actualEnd}, where page 1 of the attached PDF = original PDF page ${chapterPdfSlice.actualStart}). Read the attached textbook pages visually to find EVERY topic, heading, definition, formula, diagram, example, numerical, and exercise!`
+        : ''
+      }
 ABSOLUTE RULES:
 1. Generate EVERY SINGLE question STRICTLY from Chapter ${ch.number}: ${ch.title} in the provided uploaded textbook (${chapterPdfSlice ? 'attached original chapter PDF pages + ' : ''}extracted content).
 2. The student does NOT need to type section numbers (like 1.1 or 1.2) and may have minor spelling typos (like "physocal" instead of "physical"). Match their Custom AI Prompt intelligently to the exact matching topic/subheading inside this chapter!
@@ -1608,20 +710,20 @@ Return STRICT JSON:
       const suggested =
         allChapterTopics.length > 1
           ? allChapterTopics.map((t: any) => ({
-              id: t._id.toString(),
-              topicName: t.topicName,
-              startPdfPage: t.startPdfPage,
-              endPdfPage: t.endPdfPage,
-            }))
+            id: t._id.toString(),
+            topicName: t.topicName,
+            startPdfPage: t.startPdfPage,
+            endPdfPage: t.endPdfPage,
+          }))
           : (Array.isArray(generated?.suggestedTopics)
-              ? generated.suggestedTopics
-              : []
-            ).map((name: any, idx: number) => ({
-              id: `sug-${idx}`,
-              topicName: String(name),
-              startPdfPage: minPage,
-              endPdfPage: maxPage,
-            }));
+            ? generated.suggestedTopics
+            : []
+          ).map((name: any, idx: number) => ({
+            id: `sug-${idx}`,
+            topicName: String(name),
+            startPdfPage: minPage,
+            endPdfPage: maxPage,
+          }));
 
       return {
         ok: false,
@@ -1642,9 +744,9 @@ Return STRICT JSON:
         const questionText = String(q?.question || '').trim();
         const options = Array.isArray(q?.options)
           ? q.options
-              .map((o: any) => String(o || '').trim())
-              .filter(Boolean)
-              .slice(0, 4)
+            .map((o: any) => String(o || '').trim())
+            .filter(Boolean)
+            .slice(0, 4)
           : [];
         if (!questionText || options.length !== 4) return null;
 
@@ -1729,11 +831,30 @@ Return STRICT JSON:
   private async findMatchingLectures(params: {
     className: string;
     subject: string;
+    bookId?: string;
     chapterId?: string;
     chapterNumber?: number;
     chapterTitle?: string;
     weakTopics: string[];
   }): Promise<any[]> {
+    // Use unified textbook-aware lecture matcher (matches Book + Chapter + Topic with no duplicates)
+    try {
+      const synced = await this.textbookSync.findMatchedLectures({
+        className: params.className,
+        subjectName: params.subject,
+        bookId: params.bookId,
+        chapterId: params.chapterId,
+        chapterNumber: params.chapterNumber,
+        chapterTitle: params.chapterTitle,
+        topic: params.weakTopics?.[0] || '',
+      });
+      if (Array.isArray(synced) && synced.length > 0) {
+        return synced.slice(0, 6);
+      }
+    } catch {
+      // fallback to direct match below if needed
+    }
+
     const classNorm = this.normalizeText(params.className);
     const subjNorm = this.normalizeText(params.subject);
     const weakNorms = params.weakTopics.map((t) => this.normalizeText(t));
@@ -1757,6 +878,13 @@ Return STRICT JSON:
       const pClass = this.normalizeText(pl.className);
       const pSubj = this.normalizeText(pl.subjectName);
       if (pClass !== classNorm || pSubj !== subjNorm) continue;
+      if (
+        params.bookId &&
+        pl.bookId &&
+        String(pl.bookId) !== String(params.bookId)
+      ) {
+        continue;
+      }
 
       const url = pl.youtubeUrl || pl.playlistUrl || '';
       if (!url || seenUrls.has(url)) continue;
@@ -1769,7 +897,7 @@ Return STRICT JSON:
         params.chapterNumber &&
         Number(pl.chapterNumber) === Number(params.chapterNumber);
       const titleNorm = this.normalizeText(
-        `${pl.lectureTitle || ''} ${pl.playlistTitle || ''} ${pl.chapterName || ''}`,
+        `${pl.lectureTitle || ''} ${pl.playlistTitle || ''} ${pl.chapterName || ''} ${pl.topic || ''}`,
       );
       const matchedWeakTopic =
         params.weakTopics.find((wt, i) => {
@@ -1799,6 +927,7 @@ Return STRICT JSON:
           chapterName: pl.chapterName || params.chapterTitle || '',
           matchedTopic:
             matchedWeakTopic ||
+            pl.topic ||
             params.weakTopics[0] ||
             params.chapterTitle ||
             '',
@@ -1911,8 +1040,8 @@ Return STRICT JSON:
       const rawAns: any = answers[idx] ?? answers[String(idx)] ?? answers[q.id];
       const selectedIndex =
         rawAns !== undefined &&
-        rawAns !== null &&
-        String(rawAns).trim() !== ''
+          rawAns !== null &&
+          String(rawAns).trim() !== ''
           ? Number(rawAns)
           : null;
       const correctIndex = Number(q.correctIndex);
@@ -1957,8 +1086,8 @@ Return STRICT JSON:
           accuracy >= 75
             ? 'Strong'
             : accuracy >= 50
-            ? 'Needs Improvement'
-            : 'Weak';
+              ? 'Needs Improvement'
+              : 'Weak';
         return {
           ...t,
           accuracy,
@@ -1985,10 +1114,10 @@ Return STRICT JSON:
         ...(Types.ObjectId.isValid(body.chapterId)
           ? { chapterId: new Types.ObjectId(body.chapterId) }
           : {
-              className: body.className,
-              subject: body.subject,
-              chapter: body.chapter,
-            }),
+            className: body.className,
+            subject: body.subject,
+            chapter: body.chapter,
+          }),
       })
       .sort({ createdAt: -1 })
       .lean();
@@ -2003,16 +1132,17 @@ Return STRICT JSON:
     const recommendedLectures =
       allTopicsNeedingHelp.length > 0 || percentage < 80
         ? await this.findMatchingLectures({
-            className: body.className,
-            subject: body.subject,
-            chapterId: body.chapterId,
-            chapterNumber: body.chapterNumber,
-            chapterTitle: body.chapter,
-            weakTopics:
-              allTopicsNeedingHelp.length > 0
-                ? allTopicsNeedingHelp
-                : [body.chapter],
-          })
+          className: body.className,
+          subject: body.subject,
+          bookId: body.bookId,
+          chapterId: body.chapterId,
+          chapterNumber: body.chapterNumber,
+          chapterTitle: body.chapter,
+          weakTopics:
+            allTopicsNeedingHelp.length > 0
+              ? allTopicsNeedingHelp
+              : [body.chapter],
+        })
         : [];
 
     let aiFeedback = '';
@@ -2043,8 +1173,8 @@ Write 2-3 clear, encouraging, specific sentences of educational feedback naming 
         strongTopics.length > 0 && allTopicsNeedingHelp.length > 0
           ? `You performed strongly in ${strongTopics.join(', ')}, while ${allTopicsNeedingHelp.join(', ')} need more textbook revision and practice.`
           : percentage >= 75
-          ? `Great job scoring ${percentage}% on ${body.chapter}! Review any missed questions to reach 100% mastery.`
-          : `You scored ${percentage}% on ${body.chapter}. Re-read the original textbook pages and watch the recommended lectures before retaking the quiz.`;
+            ? `Great job scoring ${percentage}% on ${body.chapter}! Review any missed questions to reach 100% mastery.`
+            : `You scored ${percentage}% on ${body.chapter}. Re-read the original textbook pages and watch the recommended lectures before retaking the quiz.`;
     }
 
     const savedAttempt = await this.quizModel.create({
@@ -2141,8 +1271,8 @@ Write 2-3 clear, encouraging, specific sentences of educational feedback naming 
             tb.accuracy < 50
               ? 'Needs Textbook Revision'
               : tb.accuracy < 75
-              ? 'Needs Practice'
-              : 'Mastered',
+                ? 'Needs Practice'
+                : 'Mastered',
           recommendation:
             tb.accuracy < 75
               ? `Revise "${tb.topic}" from ${body.chapter} textbook pages and watch recommended lectures.`

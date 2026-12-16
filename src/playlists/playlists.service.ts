@@ -36,7 +36,7 @@ export class PlaylistsService {
     private bookModel: Model<BookDocument>,
     @InjectModel(Chapter.name)
     private chapterModel: Model<ChapterDocument>,
-  ) {}
+  ) { }
 
   private normalizeClassName(name: string): string {
     const clean = String(name || '').trim();
@@ -79,10 +79,18 @@ export class PlaylistsService {
     const listId = parsed.searchParams.get('list') || '';
     const videoId =
       parsed.searchParams.get('v') ||
-      (host === 'youtu.be' ? parsed.pathname.replace(/^\//, '').split('/')[0] : '') ||
-      (parsed.pathname.startsWith('/shorts/') ? parsed.pathname.split('/')[2] || '' : '') ||
-      (parsed.pathname.startsWith('/live/') ? parsed.pathname.split('/')[2] || '' : '') ||
-      (parsed.pathname.startsWith('/embed/') ? parsed.pathname.split('/')[2] || '' : '');
+      (host === 'youtu.be'
+        ? parsed.pathname.replace(/^\//, '').split('/')[0]
+        : '') ||
+      (parsed.pathname.startsWith('/shorts/')
+        ? parsed.pathname.split('/')[2] || ''
+        : '') ||
+      (parsed.pathname.startsWith('/live/')
+        ? parsed.pathname.split('/')[2] || ''
+        : '') ||
+      (parsed.pathname.startsWith('/embed/')
+        ? parsed.pathname.split('/')[2] || ''
+        : '');
 
     if (linkType === 'complete_playlist') {
       if (!listId) {
@@ -140,6 +148,7 @@ export class PlaylistsService {
       chapterNumber:
         typeof doc.chapterNumber === 'number' ? doc.chapterNumber : null,
       chapterName: doc.chapterName || '',
+      topic: doc.topic || '',
       lectureTitle,
       playlistTitle: lectureTitle,
       youtubeUrl,
@@ -156,7 +165,7 @@ export class PlaylistsService {
       this.classModel.find({ isActive: true }).sort({ order: 1 }).lean(),
       this.subjectModel.find({ isActive: true }).sort({ name: 1 }).lean(),
       this.bookModel.find().sort({ createdAt: -1 }).lean(),
-      this.chapterModel.find().sort({ number: 1 }).lean(),
+      this.chapterModel.find().sort({ number: 1, startPdfPage: 1 }).lean(),
     ]);
 
     const filteredClasses = classes
@@ -184,21 +193,38 @@ export class PlaylistsService {
                 b.classId?.toString() === clsId &&
                 b.subjectId?.toString() === subId,
             )
-            .map((b: any) => ({
-              id: b._id.toString(),
-              title: b.title,
-              pdfUrl: b.pdfUrl || '',
-            }));
+            .map((b: any) => {
+              const bIdStr = b._id.toString();
+              const bookChapters = chapters
+                .filter((ch: any) => ch.bookId?.toString() === bIdStr)
+                .sort((a: any, b2: any) => (a.number || 0) - (b2.number || 0))
+                .map((ch: any) => ({
+                  id: ch._id.toString(),
+                  number: ch.number,
+                  title: ch.title,
+                  bookId: bIdStr,
+                  topics: ch.topics || [],
+                }));
+              return {
+                id: bIdStr,
+                title: b.title,
+                pdfUrl: b.pdfUrl || '',
+                chapters: bookChapters,
+              };
+            });
 
           const fallbackBook = {
             id: '',
             title: `${clsName} ${sub.name} Textbook (Standard)`,
             pdfUrl: sub.bookPdfUrl || '',
+            chapters: [],
           };
 
           const resolvedBooks = subBooks.length > 0 ? subBooks : [fallbackBook];
 
-          const subChapters = chapters
+          // Prefer strictly book-scoped synced chapters when uploaded books exist!
+          const bookScopedChapters = subBooks.flatMap((b) => b.chapters || []);
+          const fallbackSubjectChapters = chapters
             .filter((ch: any) => ch.subjectId?.toString() === subId)
             .sort((a: any, b: any) => (a.number || 0) - (b.number || 0))
             .map((ch: any) => ({
@@ -206,13 +232,17 @@ export class PlaylistsService {
               number: ch.number,
               title: ch.title,
               bookId: ch.bookId ? ch.bookId.toString() : '',
+              topics: ch.topics || [],
             }));
 
           return {
             id: subId,
             name: sub.name,
             books: resolvedBooks,
-            chapters: subChapters,
+            chapters:
+              bookScopedChapters.length > 0
+                ? bookScopedChapters
+                : fallbackSubjectChapters,
           };
         });
 
@@ -274,13 +304,14 @@ export class PlaylistsService {
     let chapterId = '';
     let chapterNumber: any = null;
     let chapterName = '';
+    const topic = String(body?.topic || '').trim();
 
     if (linkType === 'chapter_wise') {
       chapterId = String(body?.chapterId || '').trim();
       chapterNumber =
         body?.chapterNumber !== undefined &&
-        body?.chapterNumber !== null &&
-        body?.chapterNumber !== ''
+          body?.chapterNumber !== null &&
+          body?.chapterNumber !== ''
           ? Number(body.chapterNumber)
           : null;
       chapterName = String(body?.chapterName || '').trim();
@@ -341,6 +372,7 @@ export class PlaylistsService {
       chapterId,
       chapterNumber,
       chapterName,
+      topic,
       lectureTitle: finalTitle,
       playlistTitle: finalTitle,
       youtubeUrl,
@@ -388,10 +420,10 @@ export class PlaylistsService {
       body?.linkType === 'chapter_wise'
         ? 'chapter_wise'
         : body?.linkType === 'complete_playlist'
-        ? 'complete_playlist'
-        : doc.linkType === 'chapter_wise'
-        ? 'chapter_wise'
-        : 'complete_playlist';
+          ? 'complete_playlist'
+          : doc.linkType === 'chapter_wise'
+            ? 'chapter_wise'
+            : 'complete_playlist';
 
     const { url: youtubeUrl, mediaId } = this.extractYouTubeMeta(
       body?.youtubeUrl ?? body?.playlistUrl ?? doc.youtubeUrl ?? doc.playlistUrl,
@@ -433,11 +465,11 @@ export class PlaylistsService {
 
     const rawTitle = String(
       body?.lectureTitle ??
-        body?.playlistTitle ??
-        body?.title ??
-        doc.lectureTitle ??
-        doc.playlistTitle ??
-        '',
+      body?.playlistTitle ??
+      body?.title ??
+      doc.lectureTitle ??
+      doc.playlistTitle ??
+      '',
     ).trim();
     const finalTitle =
       rawTitle ||
@@ -476,6 +508,9 @@ export class PlaylistsService {
     doc.chapterId = chapterId;
     doc.chapterNumber = chapterNumber;
     doc.chapterName = chapterName;
+    if (body?.topic !== undefined) {
+      doc.topic = String(body.topic || '').trim();
+    }
     doc.lectureTitle = finalTitle;
     doc.playlistTitle = finalTitle;
     doc.youtubeUrl = youtubeUrl;

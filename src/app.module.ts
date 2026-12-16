@@ -15,6 +15,7 @@ import { BooksModule } from './books/books.module';
 import { PlaylistsModule } from './playlists/playlists.module';
 import { AdaptiveModule } from './adaptive/adaptive.module';
 import { TextbookQuizModule } from './textbook-quiz/textbook-quiz.module';
+import { StudyAssistantModule } from './study-assistant/study-assistant.module';
 import { HealthController } from './health/health.controller';
 
 @Module({
@@ -47,7 +48,8 @@ import { HealthController } from './health/health.controller';
     PlaylistsModule,
     AdaptiveModule,
     TextbookQuizModule,
+    StudyAssistantModule,
   ],
   controllers: [HealthController],
 })
-export class AppModule {}
+export class AppModule { }

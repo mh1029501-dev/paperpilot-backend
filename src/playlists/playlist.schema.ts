@@ -34,6 +34,9 @@ export class SubjectPlaylist {
   chapterName?: string;
 
   @Prop({ type: String, default: '', trim: true })
+  topic?: string;
+
+  @Prop({ type: String, default: '', trim: true })
   lectureTitle?: string;
 
   @Prop({ type: String, required: true, trim: true })
