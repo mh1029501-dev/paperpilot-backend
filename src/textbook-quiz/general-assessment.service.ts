@@ -56,7 +56,6 @@ interface NormalizedQuestion {
 export class GeneralAssessmentService {
   private readonly logger = new Logger(GeneralAssessmentService.name);
 
-  // Short-lived PDF buffer cache per bookId (avoids downloading the same PDF twice during parallel 30-MCQ batching)
   private readonly pdfBufferCache = new Map<
     string,
     { buffer: Buffer; expiresAt: number }
@@ -124,7 +123,11 @@ export class GeneralAssessmentService {
 
     const totalBookPages = Number(book?.totalPages) || 0;
     start = Math.max(1, start || 1);
-    end = Math.max(start, end || (totalBookPages > 0 ? Math.min(start + 25, totalBookPages) : start + 20));
+    end = Math.max(
+      start,
+      end ||
+        (totalBookPages > 0 ? Math.min(start + 25, totalBookPages) : start + 20),
+    );
     if (totalBookPages > 0 && end > totalBookPages) {
       end = totalBookPages;
     }
@@ -187,7 +190,10 @@ export class GeneralAssessmentService {
     };
   }
 
-  private async getPdfBuffer(bookId: string, pdfUrl: string): Promise<Buffer | null> {
+  private async getPdfBuffer(
+    bookId: string,
+    pdfUrl: string,
+  ): Promise<Buffer | null> {
     if (!pdfUrl) return null;
     const cached = this.pdfBufferCache.get(bookId);
     if (cached && Date.now() < cached.expiresAt) {
@@ -249,7 +255,6 @@ export class GeneralAssessmentService {
 
       const outBytes = await outDoc.save();
       if (outBytes.byteLength > 17 * 1024 * 1024) {
-        // Reduce slice if huge scanned images exceed inline limit
         const halfIndices = pageIndices.slice(
           0,
           Math.max(1, Math.floor(pageIndices.length / 2)),
@@ -328,7 +333,9 @@ export class GeneralAssessmentService {
 
     const rawChapterText = String(chapter?.rawText || '').trim();
     const combined = [
-      topicBlocks.length ? `--- EXTRACTED CHAPTER TOPICS ---\n${topicBlocks.join('\n\n')}` : '',
+      topicBlocks.length
+        ? `--- EXTRACTED CHAPTER TOPICS ---\n${topicBlocks.join('\n\n')}`
+        : '',
       joinedPages
         ? `--- TEXTBOOK PAGES (PDF ${rangeStart}-${rangeEnd}) ---\n${joinedPages.slice(0, 18000)}`
         : rawChapterText.length > 400
@@ -359,7 +366,10 @@ export class GeneralAssessmentService {
       const questionText = String(q?.question || '').trim();
       if (!questionText || questionText.length < 8) continue;
 
-      const dedupeKey = questionText.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 80);
+      const dedupeKey = questionText
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '')
+        .slice(0, 80);
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
 
@@ -476,6 +486,123 @@ export class GeneralAssessmentService {
   }
 
   // =========================================================================
+  // 0. UPLOADED TEXTBOOK CATALOG & CHAPTERS WITH TOPICS
+  // =========================================================================
+  async getUploadedTextbookCatalog() {
+    const [books, classLevels, subjects] = await Promise.all([
+      this.bookModel
+        .find({ isPublished: { $ne: false } })
+        .sort({ createdAt: -1 })
+        .lean(),
+      this.classLevelModel.find().lean(),
+      this.subjectModel.find().lean(),
+    ]);
+
+    const classMap = new Map<string, string>();
+    for (const c of classLevels as any[]) {
+      classMap.set(String(c._id), String(c.name || 'Class 9'));
+    }
+
+    const subjectMap = new Map<string, string>();
+    for (const s of subjects as any[]) {
+      subjectMap.set(String(s._id), String(s.name || 'Subject'));
+    }
+
+    const grouped = new Map<string, any[]>();
+    for (const b of books as any[]) {
+      const className = classMap.get(String(b.classId)) || 'Class 9';
+      const subjectName = subjectMap.get(String(b.subjectId)) || 'Subject';
+
+      const formattedBook = {
+        _id: String(b._id),
+        title: b.title || `${className} ${subjectName} Textbook`,
+        className,
+        subjectName,
+        totalPages: Number(b.totalPages) || 0,
+        totalChapters: Number(b.totalChapters) || 0,
+        processingStatus: b.processingStatus || 'UPLOADED',
+        processingProgress: Number(b.processingProgress) || 0,
+      };
+
+      if (!grouped.has(className)) {
+        grouped.set(className, []);
+      }
+      grouped.get(className)!.push(formattedBook);
+    }
+
+    const classes = Array.from(grouped.entries())
+      .map(([className, classBooks]) => ({
+        className,
+        bookCount: classBooks.length,
+        books: classBooks,
+      }))
+      .sort((a, b) => {
+        const na = Number(a.className.match(/\d+/)?.[0] || 99);
+        const nb = Number(b.className.match(/\d+/)?.[0] || 99);
+        return na - nb;
+      });
+
+    return { classes };
+  }
+
+  async getChaptersWithTopics(bookId: string) {
+    const bId = this.toObjectId(bookId, 'book');
+    const [book, chapters, topics] = await Promise.all([
+      this.bookModel.findById(bId).lean(),
+      this.chapterModel.find({ bookId: bId }).sort({ number: 1 }).lean(),
+      this.topicModel.find({ bookId: bId }).sort({ orderIndex: 1 }).lean(),
+    ]);
+
+    if (!book) {
+      throw new NotFoundException('Uploaded textbook not found.');
+    }
+
+    const topicsByChapter = new Map<string, any[]>();
+    for (const t of topics as any[]) {
+      const key = String(t.chapterId);
+      if (!topicsByChapter.has(key)) topicsByChapter.set(key, []);
+      topicsByChapter.get(key)!.push({
+        _id: String(t._id),
+        topicName: this.cleanTopicLabel(t.topicName),
+        startPdfPage: Number(t.startPdfPage) || 1,
+        endPdfPage: Number(t.endPdfPage) || 1,
+        summary: t.summary || '',
+        definitionsCount: Array.isArray(t.definitions) ? t.definitions.length : 0,
+        formulasCount: Array.isArray(t.formulas) ? t.formulas.length : 0,
+      });
+    }
+
+    const formattedChapters = (chapters as any[]).map((ch) => {
+      const { startPdfPage, endPdfPage } = this.resolveChapterPageBounds(
+        ch,
+        book,
+      );
+      const extractedTopics = topicsByChapter.get(String(ch._id)) || [];
+      return {
+        _id: String(ch._id),
+        number: Number(ch.number) || 1,
+        title: ch.title || `Chapter ${ch.number || 1}`,
+        startPdfPage,
+        endPdfPage,
+        printedStartPage: ch.printedStartPage || null,
+        printedEndPage: ch.printedEndPage || null,
+        totalChapterPages: Math.max(1, endPdfPage - startPdfPage + 1),
+        extractedTopics,
+        topics: extractedTopics.length > 0 ? extractedTopics : ch.topics || [],
+      };
+    });
+
+    return {
+      book: {
+        _id: String(book._id),
+        title: book.title,
+        totalPages: Number(book.totalPages) || 0,
+      },
+      chapters: formattedChapters,
+    };
+  }
+
+  // =========================================================================
   // 1. CHECK ASSESSMENT STATUS + SAVED CUSTOM PROMPT
   // =========================================================================
   async getAssessmentStatus(
@@ -498,7 +625,8 @@ export class GeneralAssessmentService {
       .limit(10)
       .lean();
 
-    const latestCompleted = allRecords.find((r) => r.status === 'COMPLETED') || null;
+    const latestCompleted =
+      allRecords.find((r) => r.status === 'COMPLETED') || null;
     const latestAny = allRecords[0] || null;
 
     const savedCustomPrompt =
@@ -534,7 +662,7 @@ export class GeneralAssessmentService {
           correctAnswers: r.correctAnswers,
           weakTopicsCount: (r.weakTopics || []).length,
           strongTopicsCount: (r.strongTopics || []).length,
-         completedAt: r.completedAt || (r as any).updatedAt || null,
+          completedAt: r.completedAt || (r as any).updatedAt || null,
         })),
     };
   }
@@ -649,11 +777,10 @@ export class GeneralAssessmentService {
             .slice(0, 10)
         : [];
       if (requested.length === 0) {
-        if (allTopicNames.length > 0) {
-          coveredTopics = allTopicNames.slice(0, 10);
-        } else {
-          coveredTopics = [this.cleanTopicLabel(ctx.chapter.title)];
-        }
+        coveredTopics =
+          allTopicNames.length > 0
+            ? allTopicNames.slice(0, 10)
+            : [this.cleanTopicLabel(ctx.chapter.title)];
       } else {
         coveredTopics = requested;
       }
@@ -770,7 +897,6 @@ Return strictly this JSON structure:
     let allQuestions: NormalizedQuestion[] = [];
 
     if (coverageType === 'FULL_CHAPTER' && pageEnd - pageStart >= 5) {
-      // Parallel 2-half batching: fast (~12s) + guaranteed 100% coverage of first & second halves!
       const midPage = Math.floor((pageStart + pageEnd) / 2);
       const halfIdx = Math.max(1, Math.ceil(coveredTopics.length / 2));
       const firstHalfTopics = coveredTopics.slice(0, halfIdx);
@@ -812,7 +938,6 @@ Return strictly this JSON structure:
       });
     }
 
-    // Deduplicate across batches cleanly
     const seenTexts = new Set<string>();
     const finalQuestions: NormalizedQuestion[] = [];
     for (const q of allQuestions) {
@@ -832,7 +957,6 @@ Return strictly this JSON structure:
       );
     }
 
-    // Preserve any previously saved custom prompt & prior improvement history
     const previousRecord = await this.assessmentModel
       .findOne({
         studentId: sId,
@@ -918,7 +1042,6 @@ Return strictly this JSON structure:
       targetWeakTopics,
     } = params;
 
-    // Strictly recommend videos ONLY when student has weak or needs-improvement topics
     if (!targetWeakTopics || targetWeakTopics.length === 0) {
       return [];
     }
@@ -972,7 +1095,10 @@ Return strictly this JSON structure:
       instructor: string;
     }> = [];
 
-    const scoreAgainstWeakTopics = (haystackRaw: string, isSameChapter: boolean) => {
+    const scoreAgainstWeakTopics = (
+      haystackRaw: string,
+      isSameChapter: boolean,
+    ) => {
       const hay = this.normalizeTextForMatch(haystackRaw);
       let bestTopic = '';
       let bestScore = 0;
@@ -994,7 +1120,6 @@ Return strictly this JSON structure:
       }
 
       if (bestScore === 0 && isSameChapter) {
-        // Same-chapter recorded lecture directly covers this chapter's weakest topic
         bestScore = 2;
         bestTopic = targetWeakTopics[0];
       }
@@ -1043,7 +1168,8 @@ Return strictly this JSON structure:
       if (bestScore > 0) {
         candidates.push({
           id: String(pl._id),
-          title: pl.lectureTitle || pl.playlistTitle || `${subjectName} Lecture`,
+          title:
+            pl.lectureTitle || pl.playlistTitle || `${subjectName} Lecture`,
           youtubeUrl: pl.youtubeUrl || '',
           playlistUrl: pl.playlistUrl || pl.youtubeUrl || '',
           playlistId: pl.playlistId || '',
@@ -1056,12 +1182,13 @@ Return strictly this JSON structure:
       }
     }
 
-    // Deduplicate by normalized URL / playlistId and sort by highest match relevance
     candidates.sort((a, b) => b.score - a.score);
     const seenUrls = new Set<string>();
     const unique: any[] = [];
     for (const item of candidates) {
-      const key = (item.youtubeUrl || item.playlistUrl || item.playlistId).trim().toLowerCase();
+      const key = (item.youtubeUrl || item.playlistUrl || item.playlistId)
+        .trim()
+        .toLowerCase();
       if (!key || seenUrls.has(key)) continue;
       seenUrls.add(key);
       unique.push({
@@ -1230,7 +1357,6 @@ Return strictly this JSON structure:
 
     const topicsNeedingHelp = [...weakTopics, ...needsImprovementTopics];
 
-    // Match REAL recorded lectures ONLY for weak / needs-improvement topics
     const recommendedLectures = await this.findWeakTopicRecordedLectures({
       className: assessment.className,
       subjectName: assessment.subjectName,
@@ -1241,7 +1367,6 @@ Return strictly this JSON structure:
       targetWeakTopics: topicsNeedingHelp,
     });
 
-    // Generate REAL LLM Personalized Learning Plan from backend-calculated scores
     const aiLearningPlan = await this.generateAiLearningPlan({
       className: assessment.className,
       subjectName: assessment.subjectName,
@@ -1295,7 +1420,6 @@ Return strictly this JSON structure:
     assessment.improvementHistory = updatedHistory;
     await assessment.save();
 
-    // Sync into existing QuizAttempt & WeaknessReport for Dashboard & Weakness Detection continuity
     await this.syncAssessmentToDashboardAndWeakness({
       studentId: sId,
       assessment,
@@ -1600,7 +1724,6 @@ Return JSON with this exact schema:
       ? dto.selectedTopics.map((t) => this.cleanTopicLabel(t)).filter(Boolean)
       : [];
 
-    // GATE CHECK: Has student completed General Assessment for this chapter?
     const latestCompleted = await this.assessmentModel
       .findOne({
         studentId: sId,
@@ -1611,7 +1734,6 @@ Return JSON with this exact schema:
       .sort({ createdAt: -1 });
 
     if (!latestCompleted) {
-      // Automatically save custom prompt + selected topics so student does NOT lose them
       await this.saveCustomPrompt(studentId, {
         bookId: dto.bookId,
         chapterId: dto.chapterId,
@@ -1628,7 +1750,6 @@ Return JSON with this exact schema:
       };
     }
 
-    // Persist the latest custom prompt on the completed record too
     if (customPrompt) {
       latestCompleted.savedCustomPrompt = customPrompt;
       latestCompleted.savedSelectedTopics = selectedTopics;
@@ -1644,7 +1765,6 @@ Return JSON with this exact schema:
       ? requestedCount
       : 10;
 
-    // Build AI Auto-Difficulty & Personalization Strategy from General Assessment + Improvement History
     const weakTopics = latestCompleted.weakTopics || [];
     const needsImprovementTopics = latestCompleted.needsImprovementTopics || [];
     const strongTopics = latestCompleted.strongTopics || [];
@@ -1786,13 +1906,6 @@ Return strictly this JSON structure:
       );
     }
 
-    // Store pending personalized quiz cleanly inside QuizAttempt? No — return full signed-free payload?
-    // Even better: store a temporary quiz record or return questions + keep backend verification clean!
-    // Wait: To ensure 100% tamper-proof backend scoring on submit, we save an IN_PROGRESS QuizAttempt OR
-    // keep questions in assessment? Let's pass questions securely via a dedicated QuizAttempt-compatible flow
-    // where submit receives { bookId, chapterId, assessmentId, questions, answers, timeTakenSeconds, customPrompt }
-    // AND ALSO validates against server-side stored answer key!
-    // Let's return the sanitized questions + store answer key inside assessment.studentAnswers.__activePersonalizedQuiz!
     latestCompleted.studentAnswers = {
       ...(latestCompleted.studentAnswers || {}),
       __activePersonalizedQuiz: {
@@ -2035,7 +2148,6 @@ Write 2–3 encouraging, specific sentences of feedback advising what improved a
       sourceType: 'PERSONALIZED_PRACTICE',
     } as any);
 
-    // Update improvement history + personalized attempts count on ChapterGeneralAssessment
     const updatedHistory = [
       ...(Array.isArray(assessment.improvementHistory)
         ? assessment.improvementHistory
@@ -2061,7 +2173,6 @@ Write 2–3 encouraging, specific sentences of feedback advising what improved a
     }
     await assessment.save();
 
-    // Update WeaknessReport per practiced topic
     for (const t of topicBreakdown) {
       const mappedStatus =
         t.status === 'Strong'

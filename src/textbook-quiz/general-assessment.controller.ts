@@ -25,6 +25,16 @@ export class GeneralAssessmentController {
     );
   }
 
+  @Get('assessment/catalog')
+  async getUploadedCatalog() {
+    return this.assessmentService.getUploadedTextbookCatalog();
+  }
+
+  @Get('assessment/chapters')
+  async getBookChaptersWithTopics(@Query('bookId') bookId: string) {
+    return this.assessmentService.getChaptersWithTopics(bookId);
+  }
+
   @Get('assessment/status')
   async getAssessmentStatus(
     @Req() req: any,
